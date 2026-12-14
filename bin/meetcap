@@ -580,7 +580,13 @@ def cmd_rec(args):
 
     route = None
     monitored_sink = None
-    if args.app:
+    if args.only_me:
+        # Someone asked not to be recorded: keep only your own microphone, and
+        # never open the meeting's audio at all.
+        remote_source = None
+        remote_desc = "none (only my microphone)"
+        print("  Recording only your microphone - nobody else is captured.")
+    elif args.app:
         print(f"Routing '{args.app}' into a private capture sink...")
         route = AppRoute(args.app, monitor_sink=args.monitor_sink)
         route.setup()
@@ -621,7 +627,9 @@ def cmd_rec(args):
     started = datetime.now()
     try:
         procs.append(ffmpeg_record(mic, mic_path, "mic", args.rate))
-        procs.append(ffmpeg_record(remote_source, rem_path, "remote", args.rate))
+        if remote_source:
+            procs.append(ffmpeg_record(remote_source, rem_path, "remote", args.rate))
+        tracks = list(zip(procs, (mic_path, rem_path)))
         time.sleep(1.5)
         for p in procs:
             if p.poll() is not None:
@@ -646,7 +654,7 @@ def cmd_rec(args):
         while not stop.wait(2):
             elapsed = int((datetime.now() - started).total_seconds())
             sizes = []
-            for p, path in ((procs[0], mic_path), (procs[1], rem_path)):
+            for p, path in tracks:
                 alive = "" if p.poll() is None else " DEAD"
                 kb = path.stat().st_size // 1024 if path.exists() else 0
                 sizes.append(f"{p._meetcap_label} {kb:>7} KB{alive}")
@@ -698,14 +706,15 @@ def cmd_rec(args):
         "duration_seconds": int((ended - started).total_seconds()),
         "mic_source": mic,
         "remote_source": remote_desc,
-        "files": {"mic": mic_path.name, "remote": rem_path.name},
+        "files": {"mic": mic_path.name,
+                  "remote": rem_path.name if remote_source else None},
         "transcripts": {},
     }
     meta_path = Path(f"{base}.json")
     meta_path.write_text(json.dumps(meta, indent=2) + "\n")
 
     print(f"Saved to {outdir}:")
-    for p in (mic_path, rem_path):
+    for p in ((mic_path, rem_path) if remote_source else (mic_path,)):
         if captured.get(p) and p.exists():
             n = p.stat().st_size
             size = f"{n/1_000_000:.1f} MB" if n >= 1_000_000 else f"{n//1000} KB"
@@ -738,6 +747,9 @@ def main():
                         "rerouting anything (safest: cannot affect what you hear, "
                         "and cannot miss an app that is not on your default output)")
     r.add_argument("--mic", help="microphone source name")
+    r.add_argument("--only-me", dest="only_me", action="store_true",
+                   help="record only your microphone, not the meeting (for when "
+                        "someone asks not to be recorded)")
     r.add_argument("--name", default="meeting", help="label for the filenames")
     r.add_argument("--outdir", default=str(DEFAULT_OUTDIR))
     r.add_argument("--no-mic-check", action="store_true",

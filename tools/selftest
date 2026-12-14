@@ -71,8 +71,12 @@ for f in "$OUT"/*selftest-*.wav; do
 done
 
 TR="$BIN/meetcap-transcribe"
-PY=$(command -v meetcap-transcribe >/dev/null && echo "meetcap-transcribe" \
-     || echo "$(dirname "$BIN")/.venv/bin/python $TR")
+# A repo .venv exists only on a box that transcribes itself; anywhere else the
+# script runs on the system python3 (and may hand the work to a remote).
+VENV="$(dirname "$BIN")/.venv/bin/python"
+if command -v meetcap-transcribe >/dev/null; then PY="meetcap-transcribe"
+elif [ -x "$VENV" ]; then PY="$VENV $TR"
+else PY="$TR"; fi
 echo
 echo "  transcribing..."
 $PY run "$MIC" --model "${MODEL:-auto}" --language en --you "You" --them "Meeting" 2>&1 | sed 's/^/    /'

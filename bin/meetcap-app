@@ -35,6 +35,11 @@ from PyQt6.QtWidgets import (
 
 HERE = Path(__file__).resolve().parent
 MEETINGS = Path(os.environ.get("MEETCAP_OUT", Path.home() / "Recordings" / "meetings"))
+NOTICE_DIR = Path.home() / ".config" / "meetcap"
+NOTICE = ("I'm recording this meeting to make a transcript for our notes. "
+          "If you'd rather not be recorded, say so and I'll stop.")
+NOTICE_ONLY_ME = ("I'm recording only my own microphone, for my notes. "
+                  "Nobody else's voice is being recorded.")
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "meetcap"
 MODELS = ["auto", "tiny", "base", "small", "medium", "large-v3"]
 
@@ -488,6 +493,7 @@ class MeetcapWindow(QMainWindow):
             "Follow an app's device (safest)",
             "Whole system mix",
             "Only this app (isolated)",
+            "Only my microphone (no one else)",
         ])
         self.mode.setMinimumWidth(210)
         row.addWidget(self.mode)
@@ -872,6 +878,30 @@ class MeetcapWindow(QMainWindow):
 
     # ------------------------------------------------------------ recording
 
+    def show_notice(self, only_me):
+        """Tell the meeting it is being recorded, with the words ready to paste.
+
+        meetcap cannot post into a meeting's chat, so it hands you the notice on
+        the clipboard. The text is yours to change in ~/.config/meetcap/notice
+        (the full-recording one) and ~/.config/meetcap/notice-only-me.
+        """
+        name = "notice-only-me" if only_me else "notice"
+        default = (NOTICE_ONLY_ME if only_me else NOTICE)
+        try:
+            text = (NOTICE_DIR / name).read_text().strip() or default
+        except OSError:
+            text = default
+        box = QMessageBox(self)
+        box.setWindowTitle("Tell the meeting")
+        box.setText("Recording has started. Say this aloud, or paste it in the "
+                    "meeting chat:\n\n" + text)
+        copy = box.addButton("Copy notice", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(text))
+        box.setModal(False)
+        box.show()
+        self._notice_box = box          # keep it alive while it is open
+
     def toggle_record(self):
         if self.rec_proc:
             self.stop_record()
@@ -884,10 +914,13 @@ class MeetcapWindow(QMainWindow):
                 "--outdir", str(MEETINGS)]
         mode = self.mode.currentIndex()
         app = self.selected_app() or "zoom"
+        only_me = mode == 3
         if mode == 0:
             args += ["--follow", app]
         elif mode == 2:
             args += ["--app", app]
+        elif only_me:
+            args += ["--only-me"]
         mic = self.selected_mic()
         if mic:
             args += ["--mic", mic]
@@ -902,6 +935,7 @@ class MeetcapWindow(QMainWindow):
         self.rec_proc.readyRead.connect(self._read_rec)
         self.rec_proc.finished.connect(self._rec_finished)
         self.rec_proc.start(str(HERE / "meetcap"), args)
+        self.show_notice(only_me)
 
         self.started_at = datetime.now()
         self.tick.start(1000)

@@ -24,6 +24,13 @@ scrolling only when the highlight would otherwise leave the screen - word by
 word when the transcript has word timings, and by phrase when it does not, so
 transcripts made before those timings existed still follow along.
 
+When you press **Start recording**, a notice pops up with words to say aloud or
+paste into the meeting chat, and a **Copy notice** button. Change the wording in
+`~/.config/meetcap/notice` (and `notice-only-me`). If someone asks not to be
+recorded, choose **Only my microphone** under Capture: it records you and never
+opens the meeting's audio. meetcap cannot take one voice out of the meeting
+track, so opting out applies to the whole meeting.
+
 Needs PyQt6. Everything below works without it.
 
 ## One command for a whole meeting
@@ -124,7 +131,7 @@ brings the transcript back - so you can record on whatever box is in the
 meeting and transcribe on whatever box has the GPU.
 
 To make that the default on a machine, put the host on one line in
-`~/.config/meetcap/remote` (for example `todd@100.100.146.35`). The app, the
+`~/.config/meetcap/remote` (for example `user@gpu-box`). The app, the
 **Transcribe** button and `meetcap-meeting` then all send their audio there
 with no flag. `MEETCAP_REMOTE` overrides the file for one run (empty means
 "here"), `--local` ignores both, and `meetcap-transcribe probe` says which
