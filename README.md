@@ -123,6 +123,13 @@ through. `--force` overrides.
 brings the transcript back - so you can record on whatever box is in the
 meeting and transcribe on whatever box has the GPU.
 
+To make that the default on a machine, put the host on one line in
+`~/.config/meetcap/remote` (for example `todd@100.100.146.35`). The app, the
+**Transcribe** button and `meetcap-meeting` then all send their audio there
+with no flag. `MEETCAP_REMOTE` overrides the file for one run (empty means
+"here"), `--local` ignores both, and `meetcap-transcribe probe` says which
+applies. The box with the GPU has no such file, so it transcribes itself.
+
 Output is `<recording>-transcript.md` (readable, speaker-attributed) and
 `-transcript.json` (segments with timestamps, and per-word timings where the
 backend provides them - that is what lets the app follow the transcript word by

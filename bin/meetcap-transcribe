@@ -370,6 +370,30 @@ def to_markdown(merged, title, meta):
     return "\n".join(lines) + "\n"
 
 
+REMOTE_FILE = Path.home() / ".config" / "meetcap" / "remote"
+
+
+def configured_remote():
+    """The host this machine hands transcription to, or None to run here.
+
+    MEETCAP_REMOTE wins when set (an empty value means "transcribe here");
+    otherwise the first non-comment line of ~/.config/meetcap/remote. Each
+    machine says for itself where its audio goes, so nothing names a host in
+    code: the GPU box has no file and transcribes locally.
+    """
+    env = os.environ.get("MEETCAP_REMOTE")
+    if env is not None:
+        return env.strip() or None
+    try:
+        for line in REMOTE_FILE.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                return line
+    except OSError:
+        pass
+    return None
+
+
 def die(msg):
     print(f"meetcap-transcribe: {msg}", file=sys.stderr)
     sys.exit(1)
@@ -391,7 +415,8 @@ def run_remote(host, audio_paths, model, language, you, them):
 
     stem = re.sub(r"-(mic|remote)$", "", audio_paths[0].stem)
     first = f"{remote_dir}/{audio_paths[0].name}"
-    cmd = (f"meetcap-transcribe run {first} --model {model} "
+    # --local: the remote box transcribes itself even if it has a remote set.
+    cmd = (f"meetcap-transcribe run {first} --local --model {model} "
            f"--you {you!r} --them {them!r}")
     if language:
         cmd += f" --language {language}"
@@ -422,6 +447,8 @@ def cmd_probe(args):
     else:
         print("  GPU     none detected")
     print(f"  CPU     {info['cpus']} cores, {info['ram_gb']:.1f} GB RAM")
+    host = configured_remote()
+    print(f"  Sends   {'transcription to ' + host if host else 'nothing: transcribes here'}")
 
     print("\nWhisper backends installed:")
     any_backend = False
@@ -463,12 +490,13 @@ def cmd_run(args):
         die(f"{src} not found")
 
     # Hand the whole job to another machine before spending anything here.
-    if args.remote:
+    host = None if args.local else (args.remote or configured_remote())
+    if host:
         stem_ = re.sub(r"-(mic|remote)$", "", src.stem)
         candidates = [src.with_name(f"{stem_}-mic{src.suffix}"),
                       src.with_name(f"{stem_}-remote{src.suffix}")]
         files = [c for c in candidates if c.exists()] or [src]
-        run_remote(args.remote, files, args.model, args.language,
+        run_remote(host, files, args.model, args.language,
                    args.you, args.them)
         return
 
@@ -535,7 +563,10 @@ def main():
     r.add_argument("--them", default="Others", help="label for the remote track")
     r.add_argument("--remote", metavar="USER@HOST",
                    help="transcribe on another machine over ssh, then copy the "
-                        "transcript back (e.g. the GPU box)")
+                        "transcript back (e.g. the GPU box). Defaults to "
+                        "~/.config/meetcap/remote or $MEETCAP_REMOTE if set")
+    r.add_argument("--local", action="store_true",
+                   help="transcribe on this machine even if a remote is configured")
     r.add_argument("--force", action="store_true",
                    help="run even if the model looks too big for this machine")
 
