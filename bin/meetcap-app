@@ -423,6 +423,7 @@ class MeetcapWindow(QMainWindow):
         self.resize(1180, 800)
         self.rec_proc = None
         self.tr_proc = None
+        self.tr_cancelled = False
         self.started_at = None
 
         root = QWidget()
@@ -981,7 +982,10 @@ class MeetcapWindow(QMainWindow):
         self.setStyleSheet(QApplication.instance().styleSheet())
         self._set_inputs_enabled(True)
         self.status.setText("Recording saved.")
-        self.reload()
+        # Select the new recording (newest first), so Transcribe is not
+        # pointed at whatever was selected before recording started.
+        self.all_rows = self.scan()
+        self.apply_filter(select=self.all_rows[0]["stem"] if self.all_rows else None)
 
     def _set_inputs_enabled(self, on):
         for w in (self.name, self.mode, self.app_name, self.apps_btn, self.mic,
@@ -1124,11 +1128,11 @@ class MeetcapWindow(QMainWindow):
     # ---------------------------------------------------------- transcribe
 
     def transcribe_selected(self):
+        if self.tr_proc:
+            self.cancel_transcription()
+            return
         rec = self.current_recording()
         if not rec:
-            return
-        if self.tr_proc:
-            QMessageBox.information(self, "Busy", "A transcription is running.")
             return
         model = self.model.currentText()
         self.tr_proc = QProcess(self)
@@ -1136,8 +1140,9 @@ class MeetcapWindow(QMainWindow):
             QProcess.ProcessChannelMode.MergedChannels)
         self.tr_proc.readyRead.connect(self._read_tr)
         self.tr_proc.finished.connect(self._tr_finished)
-        self.tr_btn.setEnabled(False)
-        self.status.setText(f"Transcribing with '{model}'... this takes a while.")
+        self.tr_cancelled = False
+        self.tr_btn.setText("Cancel")
+        self.status.setText(f"Transcribing {rec['name']} with '{model}'... this takes a while.")
         self.tr_proc.start(transcriber(),
                            ["run", str(rec["audio"]), "--model", model,
                             "--you", "You", "--them", "Meeting"])
@@ -1150,11 +1155,24 @@ class MeetcapWindow(QMainWindow):
             if line.strip():
                 self.status.setText(line.strip())
 
+    def cancel_transcription(self):
+        """SIGTERM: the transcriber stops its job here and on a remote box."""
+        if not self.tr_proc:
+            return
+        self.tr_cancelled = True
+        self.tr_btn.setEnabled(False)
+        self.status.setText("Cancelling...")
+        self.tr_proc.terminate()
+
     def _tr_finished(self, code, _status):
         self.tr_proc = None
+        self.tr_btn.setText("Transcribe")
         self.tr_btn.setEnabled(True)
-        self.status.setText("Transcript ready." if code == 0
-                            else "Transcription failed - the audio is still safe.")
+        if self.tr_cancelled:
+            self.status.setText("Transcription cancelled. Nothing was changed.")
+        else:
+            self.status.setText("Transcript ready." if code == 0
+                                else "Transcription failed - the audio is still safe.")
         self.reload()
         self.show_selected_transcript()
 

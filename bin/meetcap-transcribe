@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from collections import Counter
@@ -496,8 +497,21 @@ def run_remote(host, audio_paths, model, language, you, them, keep_echo=False):
         cmd += f" --language {language}"
     if keep_echo:
         cmd += " --keep-echo"
+    # Run it in the background there and save its PID, so a cancel here can
+    # stop it: closing ssh alone leaves a job with no terminal running.
+    pidfile = f"{remote_dir}/{stem}.pid"
+    wrapped = (f"{cmd} & p=$!; echo $p > {pidfile}; wait $p; rc=$?; "
+               f"rm -f {pidfile}; exit $rc")
     print(f"Running on {host}: {cmd}")
-    r = subprocess.run(["ssh", host, cmd])
+    try:
+        r = subprocess.run(["ssh", host, wrapped])
+    except Cancelled:
+        # Kill only the saved PID, and only if it is still meetcap-transcribe.
+        subprocess.run(["ssh", host,
+                        f"p=$(cat {pidfile} 2>/dev/null) && "
+                        f"grep -q meetcap-transcribe /proc/$p/cmdline && kill $p; "
+                        f"rm -f {pidfile}"], timeout=20, check=False)
+        raise
     if r.returncode != 0:
         die(f"remote transcription failed on {host} (is meetcap installed there?)")
 
@@ -690,9 +704,22 @@ def main():
     {"probe": cmd_probe, "run": cmd_run, "dedupe": cmd_dedupe}[args.cmd](args)
 
 
+class Cancelled(Exception):
+    """SIGTERM, which is how the app's Cancel button stops a transcription."""
+
+
+def _cancel(_signum, _frame):
+    raise Cancelled
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _cancel)
     try:
         main()
+    except Cancelled:
+        # Nothing is written until the end, so the old transcript is untouched.
+        print("\ncancelled", file=sys.stderr)
+        sys.exit(143)
     except KeyboardInterrupt:
         # Ctrl-C before the recorders are up is a normal way to stop, not a crash.
         print("\ninterrupted", file=sys.stderr)
