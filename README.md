@@ -142,6 +142,19 @@ Output is `<recording>-transcript.md` (readable, speaker-attributed) and
 backend provides them - that is what lets the app follow the transcript word by
 word during playback).
 
+### Echo from the speakers
+
+Without headphones, your microphone also hears the meeting playing from your
+speakers, so colleagues' words turn up a second time under "You". Because the
+meeting track is recorded separately, meetcap can recognize them: it measures how
+late the mic hears the meeting (about 0.2 s through a Bluetooth speaker), then
+drops any "You" line whose words mostly match what the meeting track said just
+before. The lines stay in the JSON, marked `"echo": true`, so a bad call can be
+checked. This needs word timings (faster-whisper provides them).
+
+    meetcap-transcribe run <file> --keep-echo      # turn the check off
+    meetcap-transcribe dedupe <file>-transcript.json   # fix an older transcript, no Whisper
+
 ## Hardware
 
 **Recording asks almost nothing.** Two ffmpeg processes writing 16 kHz mono;

@@ -1329,9 +1329,11 @@ class MeetcapWindow(QMainWindow):
         if not rec or not rec.get("segments"):
             return []
         try:
-            return json.loads(rec["segments"].read_text()).get("segments") or []
+            segs = json.loads(rec["segments"].read_text()).get("segments") or []
         except (OSError, ValueError):
             return []
+        # Echo lines stay in the JSON for checking; the transcript leaves them out.
+        return [s for s in segs if not s.get("echo")]
 
     # -------------------------------------------------------------- follow
 
