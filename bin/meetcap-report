@@ -201,6 +201,17 @@ def cmd_models(args):
             print(("* " if m == d else "  ") + m)
 
 
+def cmd_info(args):
+    """Types, models and the default in one call, for the app."""
+    ts = types()
+    try:
+        ms = installed_models()
+    except SystemExit:
+        ms = []
+    print(json.dumps({"types": [{"id": t["id"], "title": t["title"]} for t in ts],
+                      "models": ms, "default": default_model(ms)}))
+
+
 def cmd_set_model(args):
     CONF.mkdir(parents=True, exist_ok=True)
     MODEL_FILE.write_text(args.model + "\n")
@@ -254,6 +265,7 @@ def main():
     t.add_argument("--json", action="store_true")
     m = sub.add_parser("models", help="models Ollama has; * marks the default")
     m.add_argument("--json", action="store_true")
+    sub.add_parser("info", help="types, models and default as JSON (for the app)")
     s = sub.add_parser("set-model", help="make a model the default")
     s.add_argument("model")
     r = sub.add_parser("run", help="write a report for a transcript")
@@ -265,7 +277,7 @@ def main():
     r.add_argument("--num-ctx", type=int, default=16384,
                    help="the model's context window in tokens (default 16384)")
     args = ap.parse_args()
-    {"types": cmd_types, "models": cmd_models, "set-model": cmd_set_model,
+    {"types": cmd_types, "models": cmd_models, "info": cmd_info, "set-model": cmd_set_model,
      "run": cmd_run}[args.cmd](args)
 
 

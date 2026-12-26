@@ -22,16 +22,16 @@ from pathlib import Path
 
 from PyQt6.QtCore import (Qt, QEvent, QFileSystemWatcher, QProcess, QRectF,
                           QTimer, QUrl)
-from PyQt6.QtGui import (QColor, QDesktopServices, QPainter, QPainterPath, QPen, QPixmap,
+from PyQt6.QtGui import (QColor, QDesktopServices, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
                          QTextCharFormat, QTextCursor, QTextDocument,
                          QTextOption)
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtPrintSupport import QPrinter
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QApplication, QButtonGroup, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QFrame, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QSlider,
-    QSplitter, QTableWidget, QTableWidgetItem, QTextBrowser, QTextEdit,
+    QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTextBrowser, QTextEdit,
     QVBoxLayout, QWidget,
 )
 
@@ -349,6 +349,12 @@ QSlider::handle:horizontal { background: #e6e8ec; width: 13px; height: 13px;
     margin: -5px 0; border-radius: 7px; }
 
 QSplitter::handle { background: transparent; width: 10px; }
+
+QPushButton#stage { background: transparent; border: 1px solid transparent;
+    border-radius: 17px; padding: 7px 18px; color: #8b93a1; font-weight: 600; }
+QPushButton#stage:hover { background: #212632; color: #e6e8ec; }
+QPushButton#stage:checked { background: #223049; border-color: #3d6ea5; color: #ffffff; }
+QLabel#rec { color: #e2564a; font-weight: 700; }
 QScrollBar:vertical { background: transparent; width: 10px; }
 QScrollBar::handle:vertical { background: #2c3340; border-radius: 5px; min-height: 30px; }
 QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
@@ -370,6 +376,7 @@ LIGHT = {
 LIGHT_OVERRIDES = """
 QTableWidget::item:selected { color: #1f2328; }
 QPushButton#row:hover { color: #1f2328; }
+QPushButton#stage:checked { color: #1f2328; }
 """
 
 
@@ -555,15 +562,50 @@ class MeetcapWindow(QMainWindow):
         lay.setContentsMargins(20, 20, 20, 14)
         lay.setSpacing(16)
 
-        lay.addWidget(self._record_card())
+        # Three phases, one at a time: set up and record, find a recording,
+        # then read and report on it. Each page holds only what its phase
+        # needs; the selection carries across, and anything running shows in
+        # the strip at the bottom whichever page is open.
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.stages = QButtonGroup(self)
+        self.stages.setExclusive(True)
+        for i, name in enumerate(["Record", "Library", "Reports"]):
+            if i:
+                line = QFrame()
+                line.setFrameShape(QFrame.Shape.HLine)
+                line.setFixedWidth(44)
+                line.setStyleSheet("color: #3a4356;")
+                bar.addWidget(line)
+            b = QPushButton(f"{i + 1}   {name}")
+            b.setObjectName("stage")
+            b.setCheckable(True)
+            b.setToolTip(f"Ctrl+{i + 1}")
+            self.stages.addButton(b, i)
+            bar.addWidget(b)
+            QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self,
+                      activated=lambda n=i: self.go(n))
+        bar.addStretch(1)
+        lay.addLayout(bar)
 
-        split = QSplitter(Qt.Orientation.Horizontal)
-        split.addWidget(self._library_panel())
-        split.addWidget(self._viewer_panel())
-        split.setSizes([560, 620])
-        lay.addWidget(split, 1)
+        self.pages = QStackedWidget()
+        rec_page = QWidget()
+        rv = QVBoxLayout(rec_page)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.addWidget(self._record_card())
+        rv.addStretch(1)
+        self.pages.addWidget(rec_page)
+        self.pages.addWidget(self._library_panel())
+        self.pages.addWidget(self._viewer_panel())
+        lay.addWidget(self.pages, 1)
+        lay.addWidget(self.transport)
+        self.stages.idClicked.connect(self.go)
 
         foot = QHBoxLayout()
+        self.rec_badge = QLabel("")
+        self.rec_badge.setObjectName("rec")
+        self.rec_badge.hide()
+        foot.addWidget(self.rec_badge)
         self.status = QLabel("Ready.")
         self.status.setObjectName("muted")
         foot.addWidget(self.status, 1)
@@ -594,6 +636,11 @@ class MeetcapWindow(QMainWindow):
         self.refresh_outputs()
         self.refresh_apps()
         self.reload()
+        self.go(1)                    # most visits are to find or read something
+        QTimer.singleShot(1500, self.fetch_report_info)
+        self.table.cellClicked.connect(self._cell_clicked)
+        self.table.cellDoubleClicked.connect(
+            lambda r, c: c != 1 and self.go(2))
 
         # A transcript can land while the window is open - from the queue, a
         # job started in a terminal, or another box. Rescan when the folder
@@ -755,8 +802,11 @@ class MeetcapWindow(QMainWindow):
         self.table.itemSelectionChanged.connect(self.show_selected_transcript)
         v.addWidget(self.table, 1)
 
-        # Transport: reviewing a recording should not mean leaving the app.
-        trow = QHBoxLayout()
+        # Transport: reviewing a recording should not mean leaving the app. It
+        # sits under the pages, so Library and Reports share one player.
+        self.transport = QWidget()
+        trow = QHBoxLayout(self.transport)
+        trow.setContentsMargins(4, 0, 4, 0)
         self.play_btn = QPushButton("\u25b6  Play")
         self.play_btn.clicked.connect(self.toggle_play)
         trow.addWidget(self.play_btn)
@@ -789,16 +839,14 @@ class MeetcapWindow(QMainWindow):
         self.clock.setMinimumWidth(96)
         trow.addWidget(self.clock)
 
-        v.addLayout(trow)
-
-        row = QHBoxLayout()
-        row.addWidget(self._label("Listen to"))
+        trow.addSpacing(12)
+        trow.addWidget(self._label("Listen to"))
         self.track = QComboBox()
         self.track.addItems(["Both", "Meeting", "You"])
         self.track.currentIndexChanged.connect(self.reload_track)
-        row.addWidget(self.track)
+        trow.addWidget(self.track)
 
-        row.addSpacing(16)
+        row = QHBoxLayout()
         row.addWidget(self._label("Model"))
         self.model = QComboBox()
         self.model.addItems(MODELS)
@@ -807,12 +855,6 @@ class MeetcapWindow(QMainWindow):
         self.tr_btn = QPushButton("Transcribe")
         self.tr_btn.clicked.connect(self.transcribe_selected)
         row.addWidget(self.tr_btn)
-
-        self.pdf_btn = QPushButton("Export PDF")
-        self.pdf_btn.setToolTip("Save this transcript as a PDF")
-        self.pdf_btn.setEnabled(False)
-        self.pdf_btn.clicked.connect(self.export_pdf)
-        row.addWidget(self.pdf_btn)
 
         folder = QPushButton("Open folder")
         folder.clicked.connect(
@@ -846,12 +888,17 @@ class MeetcapWindow(QMainWindow):
         self.back_btn.hide()
         self.back_btn.clicked.connect(lambda: self.redraw(self.current_recording(), report=False))
         top.addWidget(self.back_btn)
+        self.pdf_btn = QPushButton("Export PDF")
+        self.pdf_btn.setObjectName("row")
+        self.pdf_btn.setToolTip("Save this transcript as a PDF")
+        self.pdf_btn.setEnabled(False)
+        self.pdf_btn.clicked.connect(self.export_pdf)
+        top.addWidget(self.pdf_btn)
         self.reports_btn = QPushButton("Reports \u25be")
         self.reports_btn.setObjectName("row")
         self.reports_btn.setToolTip("Draft reports from this transcript, by a local model")
         self.reports_menu = QMenu(self)
-        self.reports_menu.aboutToShow.connect(self.build_reports_menu)
-        self.reports_btn.setMenu(self.reports_menu)
+        self.reports_btn.clicked.connect(self.open_reports_menu)
         top.addWidget(self.reports_btn)
         v.addLayout(top)
         self.viewer = QTextBrowser()
@@ -1116,6 +1163,8 @@ class MeetcapWindow(QMainWindow):
 
         self.started_at = datetime.now()
         self.tick.start(1000)
+        self.rec_badge.setText("\u25cf REC 00:00")
+        self.rec_badge.show()
         self.rec_btn.setText("Stop recording")
         self.rec_btn.setObjectName("stop")
         self.rec_btn.setStyleSheet("")
@@ -1152,6 +1201,7 @@ class MeetcapWindow(QMainWindow):
 
     def _rec_finished(self):
         self.tick.stop()
+        self.rec_badge.hide()
         self.rec_proc = None
         self.rec_btn.setText("Start recording")
         self.rec_btn.setObjectName("record")
@@ -1170,6 +1220,19 @@ class MeetcapWindow(QMainWindow):
                 except OSError:
                     pass
         self.apply_filter(select=self.all_rows[0]["stem"] if self.all_rows else None)
+        self.go(1)                    # land on the new recording, ready to transcribe
+
+    def go(self, page):
+        """Show one phase: 0 Record, 1 Library, 2 Reports."""
+        if page == 2:
+            self.fetch_report_info()
+        self.pages.setCurrentIndex(page)
+        self.stages.button(page).setChecked(True)
+        self.transport.setVisible(page != 0)
+
+    def _cell_clicked(self, row, col):
+        if col == 3 and 0 <= row < len(self.rows) and self.rows[row]["transcript"]:
+            self.go(2)
 
     def _set_inputs_enabled(self, on):
         for w in (self.name, self.mode, self.app_name, self.apps_btn, self.mic,
@@ -1181,6 +1244,7 @@ class MeetcapWindow(QMainWindow):
             return
         secs = int((datetime.now() - self.started_at).total_seconds())
         self.status.setText(f"Recording   {secs // 60:02d}:{secs % 60:02d}")
+        self.rec_badge.setText(f"\u25cf REC {secs // 60:02d}:{secs % 60:02d}")
 
     # ----------------------------------------------------------- playback
 
@@ -1880,22 +1944,39 @@ class MeetcapWindow(QMainWindow):
     def report_tool():
         return str(HERE / "meetcap-report")
 
-    def report_info(self, fresh=False):
-        """Report types and models, from the report tool (cached a minute)."""
+    def fetch_report_info(self, force=False):
+        """Ask the report tool for types and models in the background. Asking
+        Ollama goes over ssh and takes a moment; doing it while a menu opens
+        froze the click, so the menu only ever reads what is already here."""
         import time
-        if self.rp_info and not fresh and time.time() - self.rp_info[0] < 60:
-            return self.rp_info
-        def ask(*a):
-            try:
-                r = subprocess.run([self.report_tool(), *a, "--json"],
-                                   capture_output=True, text=True, timeout=25)
-                return json.loads(r.stdout) if r.returncode == 0 else None
-            except (OSError, ValueError, subprocess.TimeoutExpired):
-                return None
-        types = ask("types") or []
-        m = ask("models") or {}
-        self.rp_info = (time.time(), types, m.get("models") or [], m.get("default"))
-        return self.rp_info
+        if getattr(self, "info_proc", None):
+            return
+        if self.rp_info and not force and time.time() - self.rp_info[0] < 60:
+            return
+        self.info_proc = QProcess(self)
+        self.info_proc.finished.connect(self._info_done)
+        self.info_proc.start(self.report_tool(), ["info"])
+
+    def _info_done(self, code, _status):
+        import time
+        proc, self.info_proc = self.info_proc, None
+        try:
+            d = json.loads(bytes(proc.readAllStandardOutput()).decode()) if code == 0 else {}
+        except ValueError:
+            d = {}
+        self.rp_info = (time.time(), d.get("types") or [], d.get("models") or [],
+                        d.get("default"))
+        if self.reports_menu.isVisible():
+            self.build_reports_menu()
+
+    def report_info(self):
+        return self.rp_info or (0, [], [], None)
+
+    def open_reports_menu(self):
+        self.build_reports_menu()
+        self.reports_menu.popup(self.reports_btn.mapToGlobal(
+            self.reports_btn.rect().bottomLeft()))
+        self.fetch_report_info()
 
     def reports_of(self, rec):
         out = []
@@ -1916,6 +1997,9 @@ class MeetcapWindow(QMainWindow):
             menu.addAction("Transcribe it first").setEnabled(False)
             return
         _, types, models, default = self.report_info()
+        if not self.rp_info:
+            menu.addAction("Checking the models\u2026").setEnabled(False)
+            return
         busy = self.rp_proc is not None
         for t in types:
             a = menu.addAction(f"Write: {t['title']}")
@@ -1942,7 +2026,8 @@ class MeetcapWindow(QMainWindow):
     def set_report_model(self, name):
         subprocess.run([self.report_tool(), "set-model", name],
                        capture_output=True, text=True, timeout=10)
-        self.report_info(fresh=True)
+        if self.rp_info:                       # show the choice at once
+            self.rp_info = (self.rp_info[0], self.rp_info[1], self.rp_info[2], name)
         self.status.setText(f"Reports will use {name}.")
 
     def run_report(self, type_id):
