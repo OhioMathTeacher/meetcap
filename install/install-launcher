@@ -46,7 +46,7 @@ if ! python3 -c "import PyQt6" 2>/dev/null; then
 fi
 
 mkdir -p "$APPS" "$ICONS" || exit 1
-cp "$REPO/install/meetcap.svg" "$ICON" || exit 1
+cp "$REPO/icons/brand/mark.svg" "$ICON" || exit 1
 
 # Categories=AudioVideo is what files it under Sound & Video in Cinnamon.
 # StartupWMClass matches QApplication.setApplicationName("meetcap") in the GUI,

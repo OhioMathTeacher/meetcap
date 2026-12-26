@@ -431,11 +431,74 @@ def mark_echo(merged, you):
     return delay, marked
 
 
-def to_markdown(merged, title, meta):
+# ---------------------------------------------------------- corrections
+#
+# Whisper's lines are never rewritten. A correction is a record in
+# <stem>-edits.json - who, when, the line before and after, and why - laid on
+# top of them when the transcript is shown or written out. A correction applies
+# only while the line still says what it said when it was made, so a file that
+# was transcribed again never takes a correction meant for another line.
+
+def edits_path(folder, stem):
+    return Path(folder) / f"{stem}-edits.json"
+
+
+def load_edits(folder, stem):
+    try:
+        log = json.loads(edits_path(folder, stem).read_text())
+    except (OSError, ValueError):
+        log = {}
+    log.setdefault("originals", {})
+    log.setdefault("edits", [])
+    return log
+
+
+def transcript_fingerprint(segs):
+    """What a transcript says - speakers, times and words, not echo marks -
+    so rerunning the echo check does not count as a change."""
+    import hashlib
+    key = json.dumps([(s.get("speaker"), round(float(s.get("start") or 0), 2),
+                       s.get("text")) for s in segs], ensure_ascii=False)
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def apply_transcript_edits(segs, log):
+    """Returns (segments with corrections, corrections applied, set aside)."""
+    out = [dict(s) for s in segs]
+    applied, aside = [], []
+    for e in log.get("edits", []):
+        if e.get("target") != "transcript":
+            continue
+        i, field = e.get("seg"), e.get("field")
+        if (not isinstance(i, int) or not 0 <= i < len(out)
+                or field not in ("text", "speaker") or out[i].get(field) != e.get("before")):
+            aside.append(e)
+            continue
+        out[i][field] = e["after"]
+        if field == "text":
+            out[i].pop("words", None)      # the old word timings no longer fit
+        out[i].setdefault("corrections", []).append(e)
+        applied.append(e)
+    return out, applied, aside
+
+
+def corrected_by(applied):
+    """'Corrected by Todd Edwards, 2026-12-26 (3 changes)' - or ''."""
+    if not applied:
+        return ""
+    who = ", ".join(dict.fromkeys(e.get("by") or "?" for e in applied))
+    last = max(e.get("at", "") for e in applied)[:10]
+    n = len(applied)
+    return f"Corrected by {who}, {last} ({n} change{'s' if n != 1 else ''})"
+
+
+def to_markdown(merged, title, meta, applied=()):
     lines = [f"# {title}", ""]
     if meta.get("started"):
         lines += [f"*{meta['started'].replace('T', ' ')}"
                   + (f" · {meta['duration_seconds'] // 60} min*" if meta.get("duration_seconds") else "*"), ""]
+    if applied:
+        lines += [f"*{corrected_by(applied)}; lines marked (corrected).*", ""]
     # Names given in the app ("Zheng" for "Meeting") live in the recording's
     # metadata and are applied here, so every writer of the .md agrees. The
     # JSON keeps the track labels, which the echo check depends on.
@@ -448,7 +511,7 @@ def to_markdown(merged, title, meta):
             who = names.get(s["speaker"]) or s["speaker"]
             lines += ["", f"**{who}** · {ts(s['start'])}", ""]
             last = s["speaker"]
-        lines.append(s["text"])
+        lines.append(s["text"] + (" *(corrected)*" if s.get("corrections") else ""))
     return "\n".join(lines) + "\n"
 
 
@@ -722,7 +785,8 @@ def cmd_dedupe(args):
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
     js.write_text(json.dumps(data, indent=2) + "\n")
     md = js.with_name(f"{stem}-transcript.md")
-    md.write_text(to_markdown(merged, meta.get("name") or stem, meta))
+    fixed, applied, _ = apply_transcript_edits(merged, load_edits(js.parent, stem))
+    md.write_text(to_markdown(fixed, meta.get("name") or stem, meta, applied))
     print(f"Rewrote {md}\n        {js}")
 
 

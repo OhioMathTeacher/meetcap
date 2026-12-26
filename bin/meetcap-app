@@ -22,7 +22,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import (Qt, QByteArray, QEvent, QFileSystemWatcher, QPointF,
                           QProcess, QRectF, QSize, QTimer, QUrl)
-from PyQt6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
+from PyQt6.QtGui import (QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
                          QTextCharFormat, QTextCursor, QTextDocument,
                          QTextOption)
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -30,7 +30,7 @@ from PyQt6.QtPrintSupport import QPrinter
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-    QFormLayout, QFrame, QHBoxLayout, QHeaderView,
+    QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QPlainTextEdit, QToolTip,
     QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QSlider,
     QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTextBrowser, QTextEdit,
     QVBoxLayout, QWidget,
@@ -64,6 +64,7 @@ VIEW = {
 
 
 ICONS = HERE.parent / "icons"        # Lucide (ISC; see icons/LICENSE)
+BRAND = ICONS / "brand"              # the meetcap mark and banners
 ACCENT = "#2f6fb8"
 REC_RED = "#d1453b"
 _icon_cache = {}
@@ -87,6 +88,40 @@ def icon_pixmap(name, color, size=18, dpr=1.0):
         pix.setDevicePixelRatio(dpr)
         _icon_cache[key] = pix
     return _icon_cache[key]
+
+
+def svg_pixmap(path, w, h, dpr=2.0):
+    """A whole SVG file drawn at w x h (logical pixels), sharp on scaled screens."""
+    pix = QPixmap(int(w * dpr), int(h * dpr))
+    pix.fill(QColor(0, 0, 0, 0))
+    r = QSvgRenderer(str(path))
+    if r.isValid():
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r.render(painter, QRectF(0, 0, w * dpr, h * dpr))
+        painter.end()
+    pix.setDevicePixelRatio(dpr)
+    return pix
+
+
+def app_icon():
+    icon = QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        icon.addPixmap(svg_pixmap(BRAND / "mark.svg", size, size, 1.0))
+    return icon
+
+
+def version():
+    """Which build this is, read from git when it runs - never typed in."""
+    try:
+        r = subprocess.run(["git", "-C", str(HERE.parent), "log", "-1",
+                            "--format=%h  %cd", "--date=format:%d %b %Y"],
+                           capture_output=True, text=True, timeout=5)
+        dirty = subprocess.run(["git", "-C", str(HERE.parent), "status", "--porcelain"],
+                               capture_output=True, text=True, timeout=5).stdout.strip()
+        return r.stdout.strip() + ("  (with local changes)" if dirty else "") if r.returncode == 0 else "unknown"
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
 
 
 def load_theme():
@@ -189,7 +224,7 @@ def transcript_html(md):
 TIMESTAMP = r"\[((?:\d+:)?\d{1,2}:\d{2})\]"
 
 
-def report_html(md):
+def report_html(md, prov=None):
     """A report as HTML: its [m:ss] timestamps become links that play the
     recording from there, so each line can be checked against the audio."""
     import html as _html
@@ -209,8 +244,18 @@ def report_html(md):
             f"<a href='t:{secs(m.group(1))}' style='color:{c['who']};"
             f"text-decoration:none;'>[{m.group(1)}]</a>"), text)
 
+    def fixed(i, body):
+        """A corrected line: dotted underline, a tag, and its record on hover."""
+        e = prov[i] if prov and i < len(prov) else None
+        if not e:
+            return body
+        tip = _html.escape(correction_note(e), quote=True)
+        return (f"<span title=\"{tip}\" style='text-decoration:underline dotted;'>{body}</span>"
+                f"<span title=\"{tip}\" style='color:{c['muted']};font-size:11px;'>"
+                f"&nbsp;&nbsp;\u270e corrected</span>")
+
     out = [f"<div style='font-family:sans-serif;color:{c['ink']};'>"]
-    for raw in md.splitlines():
+    for n, raw in enumerate(md.splitlines()):
         line = raw.strip()
         if not line:
             continue
@@ -225,10 +270,11 @@ def report_html(md):
             out.append(f"<div style='color:{c['muted']};font-size:12px;padding-bottom:12px;'>"
                        f"{_html.escape(line.strip('*'))}</div>")
         elif line.startswith(("- ", "* ")):
-            out.append(f"<p style='margin:8px 0 0 {12 + indent * 18}px;'>&bull;&nbsp;{inline(line[2:])}</p>")
+            out.append(f"<p style='margin:8px 0 0 {12 + indent * 18}px;'>&bull;&nbsp;"
+                       f"{fixed(n, inline(line[2:]))}</p>")
         else:
             out.append(f"<p style='margin:3px 0 0 {24 + indent * 18}px;color:{c['muted']};'>"
-                       f"{inline(line)}</p>")
+                       f"{fixed(n, inline(line))}</p>")
     out.append("</div>")
     return "\n".join(out)
 
@@ -244,7 +290,7 @@ def _fmt(size=None, color=None, bold=False):
     return f
 
 
-def fill_transcript(doc, segs, title="", subtitle="", printing=False):
+def fill_transcript(doc, segs, title="", subtitle="", printing=False, spans=None, names=None):
     """Write the transcript into `doc`, remembering where every moment landed.
 
     Returns the marks: a time-ordered list of
@@ -276,6 +322,8 @@ def fill_transcript(doc, segs, title="", subtitle="", printing=False):
 
     last_speaker = None
     for seg in segs:
+        fixes = seg.get("corrections") or []
+        tip = "\n\n".join(correction_note(e, names) for e in fixes)
         speaker = seg.get("speaker") or ""
         if speaker != last_speaker:
             cur.insertBlock()
@@ -287,8 +335,21 @@ def fill_transcript(doc, segs, title="", subtitle="", printing=False):
         cur.insertBlock()
 
         body = _fmt(10.5, ink)
+        seg_start = cur.position()
         words = seg.get("words") or []
-        if words:
+        if fixes:
+            # A corrected line is one span: its word timings were Whisper's.
+            body.setUnderlineStyle(QTextCharFormat.UnderlineStyle.DotLine)
+            body.setUnderlineColor(QColor(who_c))
+            body.setToolTip(tip)
+            start = cur.position()
+            cur.insertText(seg.get("text", ""), body)
+            marks.append((int(float(seg.get("start") or 0) * 1000),
+                          int(float(seg.get("end") or 0) * 1000), start, cur.position()))
+            tag = _fmt(8.5, muted)
+            tag.setToolTip(tip)
+            cur.insertText("  (corrected)" if printing else "  \u270e corrected", tag)
+        elif words:
             for w in words:
                 text = w.get("word", "")
                 if not text:
@@ -303,6 +364,8 @@ def fill_transcript(doc, segs, title="", subtitle="", printing=False):
             marks.append((int(float(seg.get("start") or 0) * 1000),
                           int(float(seg.get("end") or 0) * 1000),
                           start, cur.position()))
+        if spans is not None and "_i" in seg:
+            spans.append((seg_start, cur.position(), seg["_i"]))
 
     cur.endEditBlock()
     marks.sort(key=lambda m: m[0])
@@ -314,6 +377,74 @@ def default_name(when):
     hour = when.hour % 12 or 12
     return (f"Meeting {when.strftime('%b')} {when.day}, "
             f"{hour}:{when.minute:02d} {'am' if when.hour < 12 else 'pm'}")
+
+
+_tx = None
+
+
+def tx():
+    """The transcriber module, for what the app shares with it: the .md
+    writer and the corrections logic, so there is one copy of each."""
+    global _tx
+    if _tx is None:
+        _tx = load_cli("meetcap-transcribe")
+    return _tx
+
+
+def save_edits(stem, log):
+    path = tx().edits_path(MEETINGS, stem)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(log, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(path)
+
+
+def fingerprint_text(text):
+    import hashlib
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def correction_note(e, names=None):
+    """The hover text for a correction: what it was, who changed it, why."""
+    names = names or {}
+    if e.get("field") == "speaker":
+        was = f"Was under {names.get(e.get('before'), e.get('before'))}."
+    elif e.get("field") == "lines":
+        old = "\n".join(e.get("was") or []) or "(a new line)"
+        was = f"Was: {old}"
+    else:
+        was = f"Was: \u201c{(e.get('before') or '').strip()}\u201d"
+    when = (e.get("at") or "").replace("T", " ")
+    note = f"\n{e['note']}" if e.get("note") else ""
+    return f"{was}\nCorrected by {e.get('by', '?')}, {when}.{note}"
+
+
+def report_revisions(draft, log, rid):
+    """A report as corrected: the draft with each revision laid on in turn,
+    while it still matches. Returns (text, per-line provenance, applied,
+    set aside); provenance is None for a line as drafted, or the correction
+    that made it, with the lines it replaced."""
+    import difflib
+    cur = draft
+    lines = draft.splitlines()
+    prov = [None] * len(lines)
+    applied, aside = [], []
+    for e in log.get("edits", []):
+        if e.get("target") != f"report-{rid}":
+            continue
+        if e.get("before") != cur:
+            aside.append(e)
+            continue
+        new = e["after"].splitlines()
+        sm = difflib.SequenceMatcher(None, lines, new, autojunk=False)
+        nprov = []
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal":
+                nprov += prov[i1:i2]
+            else:
+                nprov += [dict(e, field="lines", was=lines[i1:i2])] * (j2 - j1)
+        cur, lines, prov = e["after"], new, nprov
+        applied.append(e)
+    return cur, prov, applied, aside
 
 
 def transcriber():
@@ -381,6 +512,8 @@ QSlider::handle:horizontal { background: #e6e8ec; width: 13px; height: 13px;
 
 QSplitter::handle { background: transparent; width: 10px; }
 
+QPushButton#logo { background: transparent; border: none; padding: 2px; margin-top: 4px; }
+QPushButton#logo:hover { background: #212632; border-radius: 10px; }
 QPushButton#stage { background: transparent; border: 1px solid transparent;
     border-radius: 17px; padding: 7px 18px; color: #8b93a1; font-weight: 600; }
 QPushButton#stage:hover { background: #212632; color: #e6e8ec; }
@@ -689,6 +822,9 @@ class MeetcapWindow(QMainWindow):
         self.rp_out = None
         self.rp_info = None      # (time, types, models, default), cached briefly
         self.showing_report = None
+        self.show_original = False   # corrections hidden, Whisper's own words shown
+        self.spans = []              # (char_start, char_end, segment index) on screen
+        self.cur_applied, self.cur_aside, self.cur_changed = [], [], False
         self.started_at = None
 
         root = QWidget()
@@ -706,7 +842,18 @@ class MeetcapWindow(QMainWindow):
         for i in range(3):
             QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self,
                       activated=lambda n=i: self.go(n))
-        lay.addWidget(self.stage_bar)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        self.logo = QPushButton()
+        self.logo.setObjectName("logo")
+        self.logo.setIcon(QIcon(svg_pixmap(BRAND / "mark.svg", 36, 36)))
+        self.logo.setIconSize(QSize(36, 36))
+        self.logo.setToolTip("About meetcap")
+        self.logo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.logo.clicked.connect(self.show_splash)
+        head.addWidget(self.logo, 0, Qt.AlignmentFlag.AlignTop)
+        head.addWidget(self.stage_bar, 1)
+        lay.addLayout(head)
 
         self.pages = QStackedWidget()
         rec_page = QWidget()
@@ -1003,6 +1150,21 @@ class MeetcapWindow(QMainWindow):
         top = QHBoxLayout()
         self.viewer_title = self._label("TRANSCRIPT", "h")
         top.addWidget(self.viewer_title, 1)
+        self.orig_btn = QPushButton("Show original")
+        self.orig_btn.setObjectName("row")
+        self.orig_btn.setCheckable(True)
+        self.orig_btn.setToolTip("Hide the corrections and show what was first written")
+        self.set_icon(self.orig_btn, "eye", "row")
+        self.orig_btn.toggled.connect(self._toggle_original)
+        self.orig_btn.hide()
+        top.addWidget(self.orig_btn)
+        self.edit_btn = QPushButton("Edit report")
+        self.edit_btn.setObjectName("row")
+        self.edit_btn.setToolTip("Correct this report; the draft is kept and every change is recorded")
+        self.set_icon(self.edit_btn, "pencil", "row")
+        self.edit_btn.clicked.connect(self.edit_report)
+        self.edit_btn.hide()
+        top.addWidget(self.edit_btn)
         self.speakers_btn = QPushButton("Edit speakers")
         self.set_icon(self.speakers_btn, "user-pen", "row")
         self.speakers_btn.setObjectName("row")
@@ -1033,7 +1195,9 @@ class MeetcapWindow(QMainWindow):
         top.addWidget(self.reports_btn)
         v.addLayout(top)
         self.viewer = QTextBrowser()
-        self.viewer.setToolTip("Click a word to play from there")
+        self.viewer.setToolTip("Click a word to play from there. Right-click a line to correct it.")
+        self.viewer.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.viewer.customContextMenuRequested.connect(self._viewer_menu)
         self.viewer.viewport().installEventFilter(self)
         self.viewer.setOpenLinks(False)      # report timestamps play; web links open
         self.viewer.anchorClicked.connect(self._link)
@@ -1357,6 +1521,41 @@ class MeetcapWindow(QMainWindow):
         self.apply_filter(select=self.all_rows[0]["stem"] if self.all_rows else None)
         self.go(1)                    # land on the new recording, ready to transcribe
 
+    def show_splash(self):
+        """What meetcap is, in a few lines, with the build it is running."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("About meetcap")
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(28, 22, 28, 20)
+        v.setSpacing(14)
+        banner = QLabel()
+        banner.setPixmap(svg_pixmap(BRAND / f"banner-{THEME}.svg", 700, 148))
+        v.addWidget(banner)
+        body = QLabel(
+            "<p style='line-height:140%'>Record a meeting here, transcribe it with Whisper on "
+            "your own GPU machine, and draft reports with a local model. The audio and the "
+            "text stay on your machines.</p>"
+            "<p style='line-height:140%'><b>1 Record &middot; 2 Library &middot; 3 Reports</b> "
+            "&nbsp;(Ctrl+1, 2, 3)<br>Click a word to hear it. Right-click a line to correct it.</p>"
+            "<p style='line-height:140%'>Tell people you are recording. In some places it is "
+            "also the law.</p>")
+        body.setWordWrap(True)
+        body.setTextFormat(Qt.TextFormat.RichText)
+        v.addWidget(body)
+        foot = QLabel(f"Version {version()}<br>&copy; 2026 Technology Educator Alliance "
+                      "&middot; Icons: Lucide (ISC)")
+        foot.setObjectName("muted")
+        foot.setTextFormat(Qt.TextFormat.RichText)
+        v.addWidget(foot)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        btns.rejected.connect(dlg.reject)
+        v.addWidget(btns)
+        self._splash = dlg                   # kept for tests
+        if os.environ.get("MEETCAP_SHOT"):
+            dlg.show()
+        else:
+            dlg.exec()
+
     def go(self, page):
         """Show one phase: 0 Record, 1 Library, 2 Reports."""
         if page == 2:
@@ -1595,6 +1794,14 @@ class MeetcapWindow(QMainWindow):
             msg = ("Transcript ready." if code == 0
                    else "Transcription failed - the audio is still safe.")
         self.reload(refresh_viewer=False)
+        if code == 0 and not self.tr_cancelled:
+            rec = next((r for r in self.all_rows if r["stem"] == done), None)
+            if rec and rec.get("segments"):
+                try:
+                    segs = json.loads(rec["segments"].read_text()).get("segments") or []
+                    self.remember_fingerprint(rec, "transcript", tx().transcript_fingerprint(segs))
+                except (OSError, ValueError):
+                    pass
         cur = self.current_recording()
         if cur and cur["stem"] == done:
             self.render_transcript(cur)
@@ -1793,10 +2000,11 @@ class MeetcapWindow(QMainWindow):
         if not rec.get("segments"):
             return
         try:
-            tx = load_cli("meetcap-transcribe")
+            t = tx()
             segs = json.loads(rec["segments"].read_text()).get("segments") or []
+            fixed, applied, _ = t.apply_transcript_edits(segs, t.load_edits(MEETINGS, rec["stem"]))
             rec["transcript"].write_text(
-                tx.to_markdown(segs, rec["meta"].get("name") or rec["stem"], rec["meta"]))
+                t.to_markdown(fixed, rec["meta"].get("name") or rec["stem"], rec["meta"], applied))
         except Exception as e:                  # the window already shows it
             self.status.setText(f"Renamed here, but could not rewrite the .md: {e}")
 
@@ -1820,6 +2028,141 @@ class MeetcapWindow(QMainWindow):
         if rec is self.current_recording():
             self.redraw(rec)
         self.status.setText(f"Renamed to \u201c{name}\u201d. The files keep their dated names.")
+
+    # -------------------------------------------------------- corrections
+
+    def remember_fingerprint(self, rec, key, fp):
+        fps = dict(rec["meta"].get("fingerprints") or {})
+        fps[key] = fp
+        try:
+            self.write_meta(rec, fingerprints=fps)
+        except OSError:
+            pass
+
+    def _warn_changes(self, what):
+        if self.cur_changed:
+            self.viewer_title.setText(self.viewer_title.text() + "  \u26a0")
+            self.status.setText(f"This {what} changed outside meetcap since it was first opened.")
+        elif self.cur_aside:
+            n = len(self.cur_aside)
+            self.status.setText(f"{n} earlier correction{'s' if n != 1 else ''} no longer "
+                                f"match this {what} and {'are' if n != 1 else 'is'} set aside "
+                                f"(kept in the log).")
+
+    def editor_name(self):
+        """Who is correcting, for the record. Asked once per machine. It is a
+        label, not a login - meetcap has no accounts."""
+        path = NOTICE_DIR / "editor"
+        try:
+            name = path.read_text().strip()
+        except OSError:
+            name = ""
+        if name:
+            return name
+        try:
+            import pwd
+            guess = pwd.getpwuid(os.getuid()).pw_gecos.split(",")[0]
+        except (KeyError, ImportError):
+            guess = ""
+        name, ok = QInputDialog.getText(self, "meetcap", "Your name, for the record of corrections:",
+                                        text=guess)
+        name = name.strip()
+        if not ok or not name:
+            return ""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name + "\n")
+        return name
+
+    def add_correction(self, rec, entry):
+        who = self.editor_name()
+        if not who:
+            return False
+        log = tx().load_edits(MEETINGS, rec["stem"])
+        entry = dict(entry, id=1 + max([e.get("id", 0) for e in log["edits"]] or [0]),
+                     by=who, at=datetime.now().isoformat(timespec="minutes"))
+        log["edits"].append(entry)
+        try:
+            save_edits(rec["stem"], log)
+        except OSError as e:
+            self.status.setText(f"Could not save the correction: {e}")
+            return False
+        return True
+
+    def _toggle_original(self, on):
+        self.show_original = on
+        self.redraw(self.current_recording())
+
+    def _seg_at(self, pt):
+        pos = self.viewer.cursorForPosition(pt).position()
+        return next((i for a, b, i in self.spans if a <= pos <= b), None)
+
+    def _viewer_menu(self, pt):
+        menu = self.viewer.createStandardContextMenu(pt)
+        rec = self.current_recording()
+        first = menu.actions()[0] if menu.actions() else None
+        if rec and not self.showing_report and not self.show_original:
+            i = self._seg_at(pt)
+            if i is not None:
+                fix = QAction(QIcon(icon_pixmap("pencil", VIEW[THEME]["icon"], 16, 2.0)),
+                              "Correct this line\u2026", menu)
+                fix.triggered.connect(lambda: self.correct_line(rec, i))
+                menu.insertAction(first, fix)
+                names = rec["meta"].get("speakers") or {}
+                here = self._raw_corrected(rec)[i].get("speaker")
+                for lab in self.speaker_labels(rec):
+                    if lab != here:
+                        mv = QAction(f"Move to {names.get(lab) or lab}", menu)
+                        mv.triggered.connect(lambda _=False, l=lab: self.move_line(rec, i, l))
+                        menu.insertAction(first, mv)
+                menu.insertSeparator(first)
+        menu.exec(self.viewer.mapToGlobal(pt))
+
+    def _raw_corrected(self, rec):
+        segs = json.loads(rec["segments"].read_text()).get("segments") or []
+        return tx().apply_transcript_edits(segs, tx().load_edits(MEETINGS, rec["stem"]))[0]
+
+    def correct_line(self, rec, i):
+        raw = json.loads(rec["segments"].read_text()).get("segments") or []
+        now = self._raw_corrected(rec)[i].get("text", "")
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Correct this line")
+        form = QVBoxLayout(dlg)
+        heard = QLabel(f"Whisper heard:  \u201c{raw[i].get('text', '').strip()}\u201d")
+        heard.setWordWrap(True)
+        heard.setObjectName("muted")
+        form.addWidget(heard)
+        box = QPlainTextEdit(now.strip())
+        box.setMinimumSize(520, 90)
+        form.addWidget(box)
+        why = QLineEdit()
+        why.setPlaceholderText("Why (optional), for example: checked against the audio")
+        form.addWidget(why)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Save
+                                | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        form.addWidget(btns)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        new = box.toPlainText().strip()
+        if not new or new == now.strip():
+            return
+        lead = now[: len(now) - len(now.lstrip())]       # keep Whisper's leading space
+        if self.add_correction(rec, {"target": "transcript", "seg": i, "field": "text",
+                                     "before": now, "after": lead + new,
+                                     "note": why.text().strip()}):
+            self._after_correction(rec)
+
+    def move_line(self, rec, i, label):
+        before = self._raw_corrected(rec)[i].get("speaker")
+        if self.add_correction(rec, {"target": "transcript", "seg": i, "field": "speaker",
+                                     "before": before, "after": label, "note": ""}):
+            self._after_correction(rec)
+
+    def _after_correction(self, rec):
+        self.rewrite_markdown(rec)
+        self.redraw(rec)
+        self.status.setText("Corrected. The original is kept, and the change is recorded.")
 
     def speaker_labels(self, rec):
         """Track labels used in this transcript, in order of first appearance."""
@@ -1918,6 +2261,7 @@ class MeetcapWindow(QMainWindow):
             self.player.stop()
             self.player.setSource(QUrl.fromLocalFile(str(path)))
         self._update_tr_btn()
+        self.show_original = False         # each recording opens with its corrections
         self.render_transcript(rec)
 
     def render_transcript(self, rec, keep_scroll=False):
@@ -1944,10 +2288,22 @@ class MeetcapWindow(QMainWindow):
         # is what survives when only it is present. Prefer the JSON so playback
         # can follow along, and fall back rather than showing nothing.
         segs = self.load_segments(rec)
+        self.edit_btn.hide()
+        self.orig_btn.setVisible(bool(self.cur_applied) or self.show_original)
+        self.orig_btn.blockSignals(True)
+        self.orig_btn.setChecked(self.show_original)
+        self.orig_btn.blockSignals(False)
         if segs:
+            sub = rec["when"].strftime("%Y-%m-%d %H:%M")
+            if self.cur_applied:
+                sub += "   \u00b7   " + tx().corrected_by(self.cur_applied)
+            if self.show_original:
+                sub += "   \u00b7   Showing the original, without corrections"
+            self.spans = []
             self.marks = fill_transcript(
-                self.viewer.document(), segs, rec["name"],
-                rec["when"].strftime("%Y-%m-%d %H:%M"))
+                self.viewer.document(), segs, rec["name"], sub,
+                spans=self.spans, names=rec["meta"].get("speakers") or {})
+            self._warn_changes("transcript")
             self.viewer.moveCursor(QTextCursor.MoveOperation.Start)
             if keep_scroll:
                 bar.setValue(was)
@@ -1957,15 +2313,32 @@ class MeetcapWindow(QMainWindow):
         except OSError as e:
             self.viewer.setPlainText(f"Could not read transcript: {e}")
 
-    @staticmethod
-    def load_segments(rec):
-        """Timed segments for a recording, or [] if there are none to have."""
+    def load_segments(self, rec):
+        """Timed segments for a recording, with its corrections laid on
+        (unless Show original is on), or [] if there are none to have."""
+        self.cur_applied, self.cur_aside, self.cur_changed = [], [], False
         if not rec or not rec.get("segments"):
             return []
         try:
             segs = json.loads(rec["segments"].read_text()).get("segments") or []
         except (OSError, ValueError):
             return []
+        # A fingerprint of what the transcript said when meetcap first saw it
+        # (or last wrote it) makes a change made behind its back visible.
+        t = tx()
+        fp = t.transcript_fingerprint(segs)
+        known = (rec["meta"].get("fingerprints") or {}).get("transcript")
+        if known is None:
+            self.remember_fingerprint(rec, "transcript", fp)
+        elif known != fp:
+            self.cur_changed = True
+        for i, sg in enumerate(segs):
+            sg["_i"] = i
+        log = t.load_edits(MEETINGS, rec["stem"])
+        fixed, applied, aside = t.apply_transcript_edits(segs, log)
+        self.cur_aside = aside
+        if not self.show_original:
+            segs, self.cur_applied = fixed, applied
         # Echo lines stay in the JSON for checking; the transcript leaves them
         # out. Speaker names from the metadata replace the track labels.
         names = (rec.get("meta") or {}).get("speakers") or {}
@@ -2020,6 +2393,17 @@ class MeetcapWindow(QMainWindow):
     def eventFilter(self, obj, event):
         """A click on a word in the transcript plays from that word. A drag
         that selects text is left alone, so copying still works."""
+        if obj is self.viewer.viewport() and event.type() == QEvent.Type.ToolTip:
+            # A corrected line carries its record as a tooltip on the text.
+            pos = self.viewer.cursorForPosition(event.pos()).position()
+            c = QTextCursor(self.viewer.document())
+            c.setPosition(min(pos + 1, self.viewer.document().characterCount() - 1))
+            tip = c.charFormat().toolTip()
+            if tip:
+                QToolTip.showText(event.globalPos(), tip, self.viewer)
+            else:
+                QToolTip.hideText()
+            return True
         if (obj is self.viewer.viewport()
                 and event.type() == QEvent.Type.MouseButtonRelease
                 and event.button() == Qt.MouseButton.LeftButton
@@ -2224,6 +2608,10 @@ class MeetcapWindow(QMainWindow):
             self.status.setText(f"The report failed: {self.rp_last}")
             return
         self.status.setText(f"Report ready: {out.name}")
+        rec = next((r for r in self.all_rows if r["stem"] == stem), None)
+        if rec:
+            self.remember_fingerprint(rec, f"report-{self.report_id(out, rec)}",
+                                      fingerprint_text(out.read_text()))
         cur = self.current_recording()
         if cur and cur["stem"] == stem:
             self.show_report(out)
@@ -2238,11 +2626,35 @@ class MeetcapWindow(QMainWindow):
             self.status.setText(f"Could not open the report: {e}")
             return
         self.marks = []                      # word clicks belong to the transcript
+        self.spans = []
         self.mark_at = -1
         self.viewer.setExtraSelections([])
         bar = self.viewer.verticalScrollBar()
         was = bar.value() if self.showing_report == path else 0
-        self.viewer.setHtml(report_html(text))
+        rid = self.report_id(path, rec)
+        self.cur_changed = False
+        if rec:
+            known = (rec["meta"].get("fingerprints") or {}).get(f"report-{rid}")
+            fp = fingerprint_text(text)
+            if known is None:
+                self.remember_fingerprint(rec, f"report-{rid}", fp)
+            elif known != fp:
+                self.cur_changed = True
+        log = tx().load_edits(MEETINGS, rec["stem"]) if rec else {"edits": []}
+        cur, prov, applied, aside = report_revisions(text, log, rid)
+        self.cur_aside = aside
+        self.cur_applied = [] if self.show_original else applied
+        shown, marks = (text, None) if self.show_original else (cur, prov)
+        lines = shown.splitlines()
+        if self.cur_applied or self.show_original:
+            # say so under the draft line, without counting it as content
+            at = next((k for k, l in enumerate(lines) if l.startswith("*") and l.endswith("*")), 0)
+            note = (tx().corrected_by(applied) if not self.show_original
+                    else "Showing the draft, without corrections")
+            lines.insert(at + 1, f"*{note}*")
+            if marks is not None:
+                marks = marks[:at + 1] + [None] + marks[at + 1:]
+        self.viewer.setHtml(report_html("\n".join(lines), marks))
         bar.setValue(was)
         first = text.split("\n", 1)[0]
         kind = first[2:].split(":", 1)[0] if first.startswith("# ") else path.stem
@@ -2250,6 +2662,54 @@ class MeetcapWindow(QMainWindow):
                                   + (f" \u00b7 {rec['name'].upper()}" if rec else ""))
         self.showing_report = path
         self.back_btn.show()
+        self.edit_btn.setVisible(not self.show_original)
+        self.orig_btn.setVisible(bool(applied))
+        self.orig_btn.blockSignals(True)
+        self.orig_btn.setChecked(self.show_original)
+        self.orig_btn.blockSignals(False)
+        self._warn_changes("report")
+
+    def report_id(self, path, rec):
+        stem = rec["stem"] if rec else path.name.split("-report-")[0]
+        return path.name.removeprefix(f"{stem}-report-").removesuffix(".md")
+
+    def edit_report(self):
+        rec, path = self.current_recording(), self.showing_report
+        if not rec or not path:
+            return
+        rid = self.report_id(path, rec)
+        draft = path.read_text()
+        cur, _, _, _ = report_revisions(draft, tx().load_edits(MEETINGS, rec["stem"]), rid)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Edit report")
+        form = QVBoxLayout(dlg)
+        hint = QLabel("Fix what the model got wrong. The draft is kept, and the "
+                      "changed lines are marked as corrected.")
+        hint.setWordWrap(True)
+        hint.setObjectName("muted")
+        form.addWidget(hint)
+        box = QPlainTextEdit(cur)
+        box.setMinimumSize(760, 460)
+        form.addWidget(box)
+        why = QLineEdit()
+        why.setPlaceholderText("Why (optional), for example: checked against the recording")
+        form.addWidget(why)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Save
+                                | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        form.addWidget(btns)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        new = box.toPlainText()
+        if not new.endswith("\n"):
+            new += "\n"
+        if new == cur:
+            return
+        if self.add_correction(rec, {"target": f"report-{rid}", "before": cur, "after": new,
+                                     "note": why.text().strip()}):
+            self.show_report(path)
+            self.status.setText("Report corrected. The draft is kept, and the change is recorded.")
 
     # ----------------------------------------------------------------- pdf
 
@@ -2266,10 +2726,37 @@ class MeetcapWindow(QMainWindow):
             out += ".pdf"
 
         doc = QTextDocument()
+        keep = self.show_original
+        self.show_original = False             # what you send carries the corrections
         segs = self.load_segments(rec)
+        self.show_original = keep
         when = rec["when"].strftime("%A %d %B %Y, %H:%M")
+        names = rec["meta"].get("speakers") or {}
         if segs:
-            fill_transcript(doc, segs, rec["name"], when, printing=True)
+            if self.cur_applied:
+                when += "   \u00b7   " + tx().corrected_by(self.cur_applied)
+            fill_transcript(doc, segs, rec["name"], when, printing=True, names=names)
+            if self.cur_applied:
+                # Every correction, listed: what it was, what it is, who, when, why.
+                cur = QTextCursor(doc)
+                cur.movePosition(QTextCursor.MoveOperation.End)
+                cur.insertBlock()
+                cur.insertBlock()
+                cur.insertText("Corrections", _fmt(12, "#000000", bold=True))
+                raw = json.loads(rec["segments"].read_text()).get("segments") or []
+                for e in self.cur_applied:
+                    sg = raw[e["seg"]] if 0 <= e.get("seg", -1) < len(raw) else {}
+                    t0 = int(float(sg.get("start") or 0))
+                    if e.get("field") == "speaker":
+                        what = (f"moved from {names.get(e['before'], e['before'])} "
+                                f"to {names.get(e['after'], e['after'])}")
+                    else:
+                        what = f"\u201c{e['before'].strip()}\u201d \u2192 \u201c{e['after'].strip()}\u201d"
+                    cur.insertBlock()
+                    cur.insertText(f"{t0 // 60}:{t0 % 60:02d}  {what}  ({e.get('by', '?')}, "
+                                   f"{(e.get('at') or '').replace('T', ' ')}"
+                                   + (f"; {e['note']}" if e.get("note") else "") + ")",
+                                   _fmt(9, "#333333"))
         else:
             try:
                 doc.setPlainText(rec["transcript"].read_text())
@@ -2290,6 +2777,8 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("meetcap")
     app.setProperty("meetcap_arrow", arrow_icon())
+    app.setWindowIcon(app_icon())
+    app.setDesktopFileName("meetcap")
     app.setStyleSheet(css_for(THEME, app.property("meetcap_arrow")))
     if mc is None:
         QMessageBox.critical(None, "meetcap",
