@@ -20,14 +20,16 @@ from datetime import datetime
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QProcess, QRectF, QTimer, QUrl
+from PyQt6.QtCore import (Qt, QEvent, QFileSystemWatcher, QProcess, QRectF,
+                          QTimer, QUrl)
 from PyQt6.QtGui import (QColor, QPainter, QPainterPath, QPen, QPixmap,
                          QTextCharFormat, QTextCursor, QTextDocument,
                          QTextOption)
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtPrintSupport import QPrinter
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
+    QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QFormLayout, QFrame, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QSlider,
     QSplitter, QTableWidget, QTableWidgetItem, QTextBrowser, QTextEdit,
     QVBoxLayout, QWidget,
@@ -42,6 +44,37 @@ NOTICE_ONLY_ME = ("I'm recording only my own microphone, for my notes. "
                   "Nobody else's voice is being recorded.")
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "meetcap"
 MODELS = ["auto", "tiny", "base", "small", "medium", "large-v3"]
+
+# Light or dark, remembered between runs. The transcript is drawn by hand, not
+# by the stylesheet, so it has its own palette per theme.
+THEME_FILE = NOTICE_DIR / "theme"
+VIEW = {
+    "dark":  {"ink": "#c9ced8", "head": "#e8eaed", "muted": "#9aa0a8",
+              "who": "#5b9dd9", "when": "#6b7178", "hl_bg": "#3d5a80",
+              "hl_fg": "#ffffff", "has": "#5b9dd9", "none": "#6b7178"},
+    "light": {"ink": "#2b3038", "head": "#15181c", "muted": "#6b7280",
+              "who": "#1a5fa8", "when": "#7a808a", "hl_bg": "#f3d97a",
+              "hl_fg": "#15181c", "has": "#1a5fa8", "none": "#9aa0a8"},
+}
+
+
+def load_theme():
+    try:
+        t = THEME_FILE.read_text().strip()
+    except OSError:
+        return "dark"
+    return t if t in VIEW else "dark"
+
+
+THEME = load_theme()
+
+
+def save_theme(t):
+    try:
+        THEME_FILE.parent.mkdir(parents=True, exist_ok=True)
+        THEME_FILE.write_text(t + "\n")
+    except OSError:
+        pass
 
 SILENCE_DB = -80.0
 QUIET_DB = -55.0
@@ -93,6 +126,7 @@ def transcript_html(md):
     simple, so rendering it directly is both shorter and legible.
     """
     import html as _html
+    c = VIEW[THEME]
     out = ["<div style='font-family:sans-serif;'>"]
     for raw in md.splitlines():
         line = raw.strip()
@@ -100,22 +134,22 @@ def transcript_html(md):
             continue
         if line.startswith("# "):
             out.append(f"<div style='font-size:21px;font-weight:bold;"
-                       f"color:#e8eaed;padding-bottom:2px;'>"
+                       f"color:{c['head']};padding-bottom:2px;'>"
                        f"{_html.escape(line[2:])}</div>")
         elif line.startswith("*") and line.endswith("*") and "**" not in line:
-            out.append(f"<div style='color:#9aa0a8;font-size:12px;"
+            out.append(f"<div style='color:{c['muted']};font-size:12px;"
                        f"padding-bottom:14px;'>"
                        f"{_html.escape(line.strip('*'))}</div>")
         elif line.startswith("**"):
             who, _, when = line.partition("·")
             who = who.replace("*", "").strip()
             out.append(f"<div style='margin-top:18px;'>"
-                       f"<span style='color:#5b9dd9;font-weight:bold;'>"
+                       f"<span style='color:{c['who']};font-weight:bold;'>"
                        f"{_html.escape(who)}</span>"
-                       f"<span style='color:#6b7178;'>&nbsp;&nbsp;"
+                       f"<span style='color:{c['when']};'>&nbsp;&nbsp;"
                        f"{_html.escape(when.strip())}</span></div>")
         else:
-            out.append(f"<p style='color:#c9ced8;margin:4px 0 0 0;'>"
+            out.append(f"<p style='color:{c['ink']};margin:4px 0 0 0;'>"
                        f"{_html.escape(line)}</p>")
     out.append("</div>")
     return "\n".join(out)
@@ -144,11 +178,12 @@ def fill_transcript(doc, segs, title="", subtitle="", printing=False):
     `printing` swaps to ink on paper - the same document, built once, is what
     both the viewer and the PDF are made of.
     """
-    ink   = "#111111" if printing else "#c9ced8"
-    head  = "#000000" if printing else "#e8eaed"
-    muted = "#555555" if printing else "#9aa0a8"
-    who_c = "#1a4f8a" if printing else "#5b9dd9"
-    when_c = "#777777" if printing else "#6b7178"
+    c = VIEW[THEME]
+    ink   = "#111111" if printing else c["ink"]
+    head  = "#000000" if printing else c["head"]
+    muted = "#555555" if printing else c["muted"]
+    who_c = "#1a4f8a" if printing else c["who"]
+    when_c = "#777777" if printing else c["when"]
 
     doc.clear()
     cur = QTextCursor(doc)
@@ -194,6 +229,13 @@ def fill_transcript(doc, segs, title="", subtitle="", printing=False):
     cur.endEditBlock()
     marks.sort(key=lambda m: m[0])
     return marks
+
+
+def default_name(when):
+    """'Meeting Dec 26, 9:00 pm' - what an unnamed recording is called."""
+    hour = when.hour % 12 or 12
+    return (f"Meeting {when.strftime('%b')} {when.day}, "
+            f"{hour}:{when.minute:02d} {'am' if when.hour < 12 else 'pm'}")
 
 
 def transcriber():
@@ -264,6 +306,34 @@ QScrollBar:vertical { background: transparent; width: 10px; }
 QScrollBar::handle:vertical { background: #2c3340; border-radius: 5px; min-height: 30px; }
 QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
 """
+
+
+# Light theme: off-white, not pure white. Each dark colour maps to its light
+# counterpart in one pass, so a swapped colour is never swapped again.
+LIGHT = {
+    "#0f1115": "#f4f2ec", "#e6e8ec": "#1f2328", "#8b93a1": "#6a717c",
+    "#838b98": "#6b7280", "#171a20": "#fbfaf6", "#232833": "#e2ded4",
+    "#10131a": "#fffdf8", "#2a3040": "#d6d1c4", "#3d6ea5": "#b8d0ec",
+    "#4d8fd6": "#3a78c2", "#3a4356": "#bdb6a6", "#212632": "#ebe7dd",
+    "#2c3340": "#d6d1c4", "#d7dbe2": "#2b3038", "#2a3140": "#e2ddd1",
+    "#191e27": "#d9d3c5", "#5a616d": "#a3a7ae", "#262c38": "#e7e2d7",
+    "#b9c0cb": "#3d434c", "#303849": "#ddd7ca", "#464d59": "#b3b6bc",
+    "#223049": "#d7e4f3", "#1e222b": "#e7e3da", "#262b36": "#ddd8cc",
+}
+LIGHT_OVERRIDES = """
+QTableWidget::item:selected { color: #1f2328; }
+QPushButton#row:hover { color: #1f2328; }
+"""
+
+
+def css_for(theme, arrow):
+    import re
+    css = CSS.replace("__ARROW__", arrow)
+    if theme == "light":
+        css = re.sub(r"#[0-9a-fA-F]{6}\b",
+                     lambda m: LIGHT.get(m.group(0).lower(), m.group(0)), css)
+        css += LIGHT_OVERRIDES
+    return css
 
 
 def arrow_icon():
@@ -423,6 +493,8 @@ class MeetcapWindow(QMainWindow):
         self.resize(1180, 800)
         self.rec_proc = None
         self.tr_proc = None
+        self.tr_stem = None      # the recording being transcribed now
+        self.tr_queue = []       # [(stem, model)] waiting their turn
         self.tr_cancelled = False
         self.started_at = None
 
@@ -440,9 +512,17 @@ class MeetcapWindow(QMainWindow):
         split.setSizes([560, 620])
         lay.addWidget(split, 1)
 
+        foot = QHBoxLayout()
         self.status = QLabel("Ready.")
         self.status.setObjectName("muted")
-        lay.addWidget(self.status)
+        foot.addWidget(self.status, 1)
+        self.theme_btn = QPushButton()
+        self.theme_btn.setObjectName("row")
+        self.theme_btn.setFixedWidth(34)
+        self.theme_btn.clicked.connect(self.toggle_theme)
+        foot.addWidget(self.theme_btn)
+        lay.addLayout(foot)
+        self._label_theme_btn()
 
         self.tick = QTimer(self)
         self.tick.timeout.connect(self._on_tick)
@@ -464,6 +544,17 @@ class MeetcapWindow(QMainWindow):
         self.refresh_apps()
         self.reload()
 
+        # A transcript can land while the window is open - from the queue, a
+        # job started in a terminal, or another box. Rescan when the folder
+        # changes, after it settles, without touching what is playing.
+        self.watcher = QFileSystemWatcher(self)
+        if MEETINGS.is_dir():
+            self.watcher.addPath(str(MEETINGS))
+        self.rescan_timer = QTimer(self)
+        self.rescan_timer.setSingleShot(True)
+        self.rescan_timer.timeout.connect(self.auto_rescan)
+        self.watcher.directoryChanged.connect(lambda _p: self.rescan_timer.start(1500))
+
         self.mic.currentIndexChanged.connect(self.restart_taps)
         self.out_dev.currentIndexChanged.connect(self.restart_taps)
         if not os.environ.get("MEETCAP_SHOT"):
@@ -484,7 +575,8 @@ class MeetcapWindow(QMainWindow):
 
         row = QHBoxLayout()
         row.addWidget(self._label("Name"))
-        self.name = QLineEdit("meeting")
+        self.name = QLineEdit()
+        self.name.setPlaceholderText("What's this meeting?")
         self.name.setMaximumWidth(190)
         row.addWidget(self.name)
 
@@ -597,7 +689,12 @@ class MeetcapWindow(QMainWindow):
         self.table.setShowGrid(False)
         self.table.setSelectionBehavior(
             QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        # Click a selected name (or double-click, or F2) to rename it. Only the
+        # Name cells are editable; the files keep their dated names.
+        self.table.setEditTriggers(QTableWidget.EditTrigger.DoubleClicked
+                                   | QTableWidget.EditTrigger.SelectedClicked
+                                   | QTableWidget.EditTrigger.EditKeyPressed)
+        self.table.itemChanged.connect(self._renamed)
         h = self.table.horizontalHeader()
         h.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         h.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -683,9 +780,19 @@ class MeetcapWindow(QMainWindow):
         v = QVBoxLayout(card)
         v.setContentsMargins(20, 16, 20, 18)
         v.setSpacing(12)
+        top = QHBoxLayout()
         self.viewer_title = self._label("TRANSCRIPT", "h")
-        v.addWidget(self.viewer_title)
+        top.addWidget(self.viewer_title, 1)
+        self.speakers_btn = QPushButton("Speakers")
+        self.speakers_btn.setObjectName("row")
+        self.speakers_btn.setToolTip("Name the speakers in this transcript")
+        self.speakers_btn.setEnabled(False)
+        self.speakers_btn.clicked.connect(self.edit_speakers)
+        top.addWidget(self.speakers_btn)
+        v.addLayout(top)
         self.viewer = QTextBrowser()
+        self.viewer.setToolTip("Click a word to play from there")
+        self.viewer.viewport().installEventFilter(self)
         self.viewer.setOpenExternalLinks(True)
         self.viewer.setWordWrapMode(QTextOption.WrapMode.WordWrap)
 
@@ -911,6 +1018,10 @@ class MeetcapWindow(QMainWindow):
 
     def start_record(self):
         MEETINGS.mkdir(parents=True, exist_ok=True)
+        # Left blank, the files keep the short label "meeting" (their names
+        # already carry the date and time) and the recording is named from
+        # its start time when it is saved, so the list is never all "meeting".
+        self.rec_unnamed = not self.name.text().strip()
         args = ["rec", "--name", self.name.text().strip() or "meeting",
                 "--outdir", str(MEETINGS)]
         mode = self.mode.currentIndex()
@@ -985,6 +1096,14 @@ class MeetcapWindow(QMainWindow):
         # Select the new recording (newest first), so Transcribe is not
         # pointed at whatever was selected before recording started.
         self.all_rows = self.scan()
+        if getattr(self, "rec_unnamed", False) and self.all_rows:
+            new = self.all_rows[0]
+            if new["name"] == "meeting":
+                try:
+                    new["name"] = default_name(new["when"])
+                    self.write_meta(new, name=new["name"])
+                except OSError:
+                    pass
         self.apply_filter(select=self.all_rows[0]["stem"] if self.all_rows else None)
 
     def _set_inputs_enabled(self, on):
@@ -1128,20 +1247,53 @@ class MeetcapWindow(QMainWindow):
     # ---------------------------------------------------------- transcribe
 
     def transcribe_selected(self):
-        if self.tr_proc:
-            self.cancel_transcription()
-            return
+        """One job at a time. While one runs, the button queues the selection
+        (or takes it back off the queue); on the running one it cancels."""
         rec = self.current_recording()
-        if not rec:
+        if self.tr_proc:
+            if not rec or rec["stem"] == self.tr_stem:
+                self.cancel_transcription()
+                return
+            waiting = [q for q in self.tr_queue if q[0] == rec["stem"]]
+            if waiting:
+                self.tr_queue.remove(waiting[0])
+            else:
+                self.tr_queue.append((rec["stem"], self.model.currentText()))
+            self._show_queue()
+            self._update_tr_btn()
+            self._fill_table()
             return
-        model = self.model.currentText()
+        if rec:
+            self._start_transcription(rec, self.model.currentText())
+
+    def _show_queue(self):
+        name = next((r["name"] for r in self.all_rows if r["stem"] == self.tr_stem),
+                    self.tr_stem)
+        n = len(self.tr_queue)
+        self.status.setText(f"Transcribing {name}\u2026"
+                            + (f"  {n} waiting." if n else ""))
+
+    def _update_tr_btn(self):
+        rec = self.current_recording()
+        if not self.tr_proc:
+            self.tr_btn.setText("Transcribe")
+        elif not rec or rec["stem"] == self.tr_stem:
+            self.tr_btn.setText("Cancel")
+        elif any(q[0] == rec["stem"] for q in self.tr_queue):
+            self.tr_btn.setText("Remove from queue")
+        else:
+            self.tr_btn.setText("Add to queue")
+
+    def _start_transcription(self, rec, model):
+        self.tr_stem = rec["stem"]
         self.tr_proc = QProcess(self)
         self.tr_proc.setProcessChannelMode(
             QProcess.ProcessChannelMode.MergedChannels)
         self.tr_proc.readyRead.connect(self._read_tr)
         self.tr_proc.finished.connect(self._tr_finished)
         self.tr_cancelled = False
-        self.tr_btn.setText("Cancel")
+        self._update_tr_btn()
+        self._fill_table()
         self.status.setText(f"Transcribing {rec['name']} with '{model}'... this takes a while.")
         self.tr_proc.start(transcriber(),
                            ["run", str(rec["audio"]), "--model", model,
@@ -1165,16 +1317,30 @@ class MeetcapWindow(QMainWindow):
         self.tr_proc.terminate()
 
     def _tr_finished(self, code, _status):
+        done = self.tr_stem
         self.tr_proc = None
-        self.tr_btn.setText("Transcribe")
+        self.tr_stem = None
         self.tr_btn.setEnabled(True)
         if self.tr_cancelled:
-            self.status.setText("Transcription cancelled. Nothing was changed.")
+            msg = "Transcription cancelled. Nothing was changed."
         else:
-            self.status.setText("Transcript ready." if code == 0
-                                else "Transcription failed - the audio is still safe.")
-        self.reload()
-        self.show_selected_transcript()
+            msg = ("Transcript ready." if code == 0
+                   else "Transcription failed - the audio is still safe.")
+        self.reload(refresh_viewer=False)
+        cur = self.current_recording()
+        if cur and cur["stem"] == done:
+            self.render_transcript(cur)
+        # Cancel stops the running job only; the queue carries on.
+        while self.tr_queue:
+            stem, model = self.tr_queue.pop(0)
+            rec = next((r for r in self.all_rows if r["stem"] == stem), None)
+            if rec:
+                self._start_transcription(rec, model)
+                self._show_queue()
+                return
+        self._update_tr_btn()
+        self._fill_table()
+        self.status.setText(msg)
 
     # ------------------------------------------------------------- library
 
@@ -1216,12 +1382,29 @@ class MeetcapWindow(QMainWindow):
             })
         return out
 
-    def reload(self):
+    def reload(self, refresh_viewer=True):
         keep = self.current_recording()
         self.all_rows = self.scan()
-        self.apply_filter(select=keep["stem"] if keep else None)
+        self.apply_filter(select=keep["stem"] if keep else None,
+                          refresh_viewer=refresh_viewer)
 
-    def apply_filter(self, _text=None, select=None):
+    def auto_rescan(self):
+        """Pick up new recordings and transcripts without stopping playback."""
+        if MEETINGS.is_dir() and str(MEETINGS) not in self.watcher.directories():
+            self.watcher.addPath(str(MEETINGS))
+        sig = lambda rows: [(r["stem"], bool(r["transcript"]), r["name"]) for r in rows]
+        new = self.scan()
+        if sig(new) == sig(self.all_rows):
+            return
+        cur = self.current_recording()
+        had = bool(cur and cur["transcript"])
+        self.all_rows = new
+        self.apply_filter(select=cur["stem"] if cur else None, refresh_viewer=False)
+        cur = self.current_recording()
+        if cur and bool(cur["transcript"]) != had:
+            self.render_transcript(cur)
+
+    def apply_filter(self, _text=None, select=None, refresh_viewer=True):
         """Filter by meeting name or date - 200 recordings is a lot to scroll."""
         needle = self.filter.text().strip().lower() if hasattr(self, "filter") else ""
         if needle:
@@ -1235,34 +1418,153 @@ class MeetcapWindow(QMainWindow):
         self.count_lbl.setText(f"{shown} of {total}" if shown != total
                                else f"{total} recording{'s' if total != 1 else ''}")
         self._fill_table()
-        for i, r in enumerate(self.rows):
-            if select and r["stem"] == select:
-                self.table.selectRow(i)
-                self.show_selected_transcript()
-                return
-        if self.rows:
-            self.table.selectRow(0)
-        else:
-            self.viewer.setHtml("")
-            self.viewer_title.setText("TRANSCRIPT")
+        # Without refresh_viewer the selection is restored quietly, so a
+        # rescan does not reload the player or the transcript under you.
+        self.table.blockSignals(not refresh_viewer)
+        try:
+            for i, r in enumerate(self.rows):
+                if select and r["stem"] == select:
+                    self.table.selectRow(i)
+                    if refresh_viewer:
+                        self.show_selected_transcript()
+                    return
+            if self.rows:
+                self.table.selectRow(0)
+            else:
+                self.viewer.setHtml("")
+                self.viewer_title.setText("TRANSCRIPT")
+        finally:
+            self.table.blockSignals(False)
         # selectRow does not re-emit when the row index is unchanged, so the
         # viewer would keep showing the previously selected recording.
-        self.show_selected_transcript()
+        if refresh_viewer:
+            self.show_selected_transcript()
 
     def _fill_table(self):
-        self.table.setRowCount(len(self.rows))
-        for i, r in enumerate(self.rows):
-            secs = r["seconds"]
-            length = f"{secs // 60}:{secs % 60:02d}" if secs else "-"
-            cells = [r["when"].strftime("%b %d  %H:%M"), r["name"], length,
-                     "View" if r["transcript"] else "-"]
-            for c, text in enumerate(cells):
-                item = QTableWidgetItem(text)
-                if c == 3:
-                    item.setForeground(QColor("#5b9dd9" if r["transcript"]
-                                              else "#6b7178"))
-                self.table.setItem(i, c, item)
-            self.table.setCellWidget(i, 4, self._row_actions(i, r))
+        c = VIEW[THEME]
+        queued = [q[0] for q in self.tr_queue]
+        self.table.blockSignals(True)          # filling is not renaming
+        try:
+            self.table.setRowCount(len(self.rows))
+            for i, r in enumerate(self.rows):
+                secs = r["seconds"]
+                length = f"{secs // 60}:{secs % 60:02d}" if secs else "-"
+                if r["stem"] == self.tr_stem:
+                    state = "Running"
+                elif r["stem"] in queued:
+                    state = f"Queued {queued.index(r['stem']) + 1}"
+                else:
+                    state = "View" if r["transcript"] else "-"
+                cells = [r["when"].strftime("%b %d  %H:%M"), r["name"], length, state]
+                for col, text in enumerate(cells):
+                    item = QTableWidgetItem(text)
+                    if col != 1:
+                        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    else:
+                        item.setToolTip("Click again to rename")
+                    if col == 3:
+                        item.setForeground(QColor(c["has"] if r["transcript"]
+                                                  or state != "-" else c["none"]))
+                    self.table.setItem(i, col, item)
+                self.table.setCellWidget(i, 4, self._row_actions(i, r))
+        finally:
+            self.table.blockSignals(False)
+
+    # ------------------------------------------------------------- naming
+
+    @staticmethod
+    def write_meta(rec, **changes):
+        """Merge changes into the recording's .json, which meetcap and the
+        transcriber also read; unknown keys are theirs to keep."""
+        path = MEETINGS / f"{rec['stem']}.json"
+        try:
+            meta = json.loads(path.read_text()) if path.exists() else {}
+        except (OSError, ValueError):
+            meta = {}
+        meta.update(changes)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(meta, indent=2) + "\n")
+        tmp.replace(path)
+        rec["meta"] = meta
+        return meta
+
+    def rewrite_markdown(self, rec):
+        """The .md is made from the JSON; rewrite it after a rename so the
+        file on disk says what the window says."""
+        if not rec.get("segments"):
+            return
+        try:
+            tx = load_cli("meetcap-transcribe")
+            segs = json.loads(rec["segments"].read_text()).get("segments") or []
+            rec["transcript"].write_text(
+                tx.to_markdown(segs, rec["meta"].get("name") or rec["stem"], rec["meta"]))
+        except Exception as e:                  # the window already shows it
+            self.status.setText(f"Renamed here, but could not rewrite the .md: {e}")
+
+    def _renamed(self, item):
+        if item.column() != 1 or not (0 <= item.row() < len(self.rows)):
+            return
+        rec = self.rows[item.row()]
+        name = item.text().strip()
+        if not name or name == rec["name"]:
+            self.table.blockSignals(True)
+            item.setText(rec["name"])
+            self.table.blockSignals(False)
+            return
+        try:
+            self.write_meta(rec, name=name)
+        except OSError as e:
+            self.status.setText(f"Could not rename: {e}")
+            return
+        rec["name"] = name
+        self.rewrite_markdown(rec)
+        if rec is self.current_recording():
+            self.render_transcript(rec, keep_scroll=True)
+        self.status.setText(f"Renamed to \u201c{name}\u201d. The files keep their dated names.")
+
+    def speaker_labels(self, rec):
+        """Track labels used in this transcript, in order of first appearance."""
+        try:
+            segs = json.loads(rec["segments"].read_text()).get("segments") or []
+        except (OSError, ValueError, AttributeError):
+            return []
+        seen = []
+        for sg in segs:
+            if sg.get("speaker") and sg["speaker"] not in seen:
+                seen.append(sg["speaker"])
+        return seen
+
+    def edit_speakers(self):
+        rec = self.current_recording()
+        labels = self.speaker_labels(rec) if rec else []
+        if not labels:
+            return
+        names = dict(rec["meta"].get("speakers") or {})
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Speakers")
+        form = QFormLayout(dlg)
+        boxes = {}
+        for lab in labels:
+            box = QLineEdit(names.get(lab, ""))
+            box.setPlaceholderText(lab)
+            form.addRow(lab, box)
+            boxes[lab] = box
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Save
+                                | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        form.addRow(btns)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        new = {lab: b.text().strip() for lab, b in boxes.items() if b.text().strip()}
+        try:
+            self.write_meta(rec, speakers=new)
+        except OSError as e:
+            self.status.setText(f"Could not save the names: {e}")
+            return
+        self.rewrite_markdown(rec)
+        self.render_transcript(rec, keep_scroll=True)
+        self.status.setText("Speakers named.")
 
     def _row_actions(self, i, rec):
         """Play and Export, on the row itself - the recording is right there."""
@@ -1314,7 +1616,16 @@ class MeetcapWindow(QMainWindow):
         if path:
             self.player.stop()
             self.player.setSource(QUrl.fromLocalFile(str(path)))
+        self._update_tr_btn()
+        self.render_transcript(rec)
+
+    def render_transcript(self, rec, keep_scroll=False):
+        """Draw the transcript for `rec` without touching the player, so a
+        rename, a theme change or a rescan does not stop playback."""
+        bar = self.viewer.verticalScrollBar()
+        was = bar.value()
         self.viewer_title.setText(f"TRANSCRIPT · {rec['name'].upper()}")
+        self.speakers_btn.setEnabled(bool(rec.get("segments")))
         self.marks = []
         self.mark_at = -1
         self.viewer.setExtraSelections([])
@@ -1335,6 +1646,8 @@ class MeetcapWindow(QMainWindow):
                 self.viewer.document(), segs, rec["name"],
                 rec["when"].strftime("%Y-%m-%d %H:%M"))
             self.viewer.moveCursor(QTextCursor.MoveOperation.Start)
+            if keep_scroll:
+                bar.setValue(was)
             return
         try:
             self.viewer.setHtml(transcript_html(rec["transcript"].read_text()))
@@ -1350,8 +1663,17 @@ class MeetcapWindow(QMainWindow):
             segs = json.loads(rec["segments"].read_text()).get("segments") or []
         except (OSError, ValueError):
             return []
-        # Echo lines stay in the JSON for checking; the transcript leaves them out.
-        return [s for s in segs if not s.get("echo")]
+        # Echo lines stay in the JSON for checking; the transcript leaves them
+        # out. Speaker names from the metadata replace the track labels.
+        names = (rec.get("meta") or {}).get("speakers") or {}
+        out = []
+        for s in segs:
+            if s.get("echo"):
+                continue
+            if names.get(s.get("speaker")):
+                s = dict(s, speaker=names[s["speaker"]])
+            out.append(s)
+        return out
 
     # -------------------------------------------------------------- follow
 
@@ -1380,8 +1702,8 @@ class MeetcapWindow(QMainWindow):
         sel.cursor = QTextCursor(self.viewer.document())
         sel.cursor.setPosition(cstart)
         sel.cursor.setPosition(cend, QTextCursor.MoveMode.KeepAnchor)
-        sel.format.setBackground(QColor("#3d5a80"))
-        sel.format.setForeground(QColor("#ffffff"))
+        sel.format.setBackground(QColor(VIEW[THEME]["hl_bg"]))
+        sel.format.setForeground(QColor(VIEW[THEME]["hl_fg"]))
         self.viewer.setExtraSelections([sel])
 
         # Scroll only when the highlight would otherwise be off screen, so
@@ -1391,6 +1713,50 @@ class MeetcapWindow(QMainWindow):
             bar = self.viewer.verticalScrollBar()
             bar.setValue(bar.value() + rect.top()
                          - self.viewer.viewport().height() // 3)
+
+    def eventFilter(self, obj, event):
+        """A click on a word in the transcript plays from that word. A drag
+        that selects text is left alone, so copying still works."""
+        if (obj is self.viewer.viewport()
+                and event.type() == QEvent.Type.MouseButtonRelease
+                and event.button() == Qt.MouseButton.LeftButton
+                and self.marks
+                and not self.viewer.textCursor().hasSelection()):
+            pos = self.viewer.cursorForPosition(event.position().toPoint()).position()
+            hit = next((m for m in self.marks if m[2] <= pos <= m[3]), None)
+            if hit:
+                self.play_from(hit[0])
+        return super().eventFilter(obj, event)
+
+    def play_from(self, ms):
+        if self.player.source().isEmpty():
+            path = self.track_path(self.current_recording())
+            if not path:
+                return
+            self.player.setSource(QUrl.fromLocalFile(str(path)))
+        self.player.setPosition(max(0, ms - 250))   # a breath before the word
+        self.player.play()
+
+    # --------------------------------------------------------------- theme
+
+    def _label_theme_btn(self):
+        self.theme_btn.setText("\u263e" if THEME == "light" else "\u2600")
+        self.theme_btn.setToolTip("Dark theme" if THEME == "light" else "Light theme")
+
+    def toggle_theme(self):
+        global THEME
+        THEME = "light" if THEME == "dark" else "dark"
+        save_theme(THEME)
+        app = QApplication.instance()
+        css = css_for(THEME, app.property("meetcap_arrow"))
+        app.setStyleSheet(css)
+        self.setStyleSheet(css)
+        self._label_theme_btn()
+        self._fill_table()
+        self.mark_at = -1
+        rec = self.current_recording()
+        if rec:
+            self.render_transcript(rec, keep_scroll=True)
 
     # ----------------------------------------------------------------- pdf
 
@@ -1430,7 +1796,8 @@ class MeetcapWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("meetcap")
-    app.setStyleSheet(CSS.replace("__ARROW__", arrow_icon()))
+    app.setProperty("meetcap_arrow", arrow_icon())
+    app.setStyleSheet(css_for(THEME, app.property("meetcap_arrow")))
     if mc is None:
         QMessageBox.critical(None, "meetcap",
                              f"Could not load the meetcap CLI:\n{_load_error}")

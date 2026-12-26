@@ -434,12 +434,17 @@ def to_markdown(merged, title, meta):
     if meta.get("started"):
         lines += [f"*{meta['started'].replace('T', ' ')}"
                   + (f" · {meta['duration_seconds'] // 60} min*" if meta.get("duration_seconds") else "*"), ""]
+    # Names given in the app ("Zheng" for "Meeting") live in the recording's
+    # metadata and are applied here, so every writer of the .md agrees. The
+    # JSON keeps the track labels, which the echo check depends on.
+    names = meta.get("speakers") or {}
     last = None
     for s in merged:
         if s.get("echo"):
             continue
         if s["speaker"] != last:
-            lines += ["", f"**{s['speaker']}** · {ts(s['start'])}", ""]
+            who = names.get(s["speaker"]) or s["speaker"]
+            lines += ["", f"**{who}** · {ts(s['start'])}", ""]
             last = s["speaker"]
         lines.append(s["text"])
     return "\n".join(lines) + "\n"
