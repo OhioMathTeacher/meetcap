@@ -247,6 +247,14 @@ microphone, per-app isolation, two-track separation, and transcription.
 `check` is the whole point of this being a separate step. A meeting recorded
 with a dead microphone looks exactly like a working one until you play it back.
 
+In the app, **Run pre-flight check** on the Record page does this as a
+checklist: the microphone (muted? Bluetooth stuck in headset mode?), your voice
+(speech level, room noise, clipping - say a sentence when it asks), the meeting
+audio output, an echo test that plays a short tone and listens for it on your
+mic, disk space in hours of recording, and whether the transcribing machine and
+its Ollama answer. The −3 dB / +3 dB buttons set the microphone's system level,
+which every app shares.
+
 ## Note
 
 Tell people you are recording. In some places it is also the law.

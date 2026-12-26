@@ -11,6 +11,7 @@ the transcript readable next to the recording it came from.
 """
 
 import json
+import re
 import os
 import shutil
 import signal
@@ -21,7 +22,7 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 from PyQt6.QtCore import (Qt, QByteArray, QEvent, QFileSystemWatcher, QPointF,
-                          QProcess, QRectF, QSize, QTimer, QUrl)
+                          QProcess, QRectF, QSize, QThread, QTimer, QUrl, pyqtSignal)
 from PyQt6.QtGui import (QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
                          QTextCharFormat, QTextCursor, QTextDocument,
                          QTextOption)
@@ -29,7 +30,7 @@ from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtPrintSupport import QPrinter
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QPlainTextEdit, QToolTip,
     QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QSlider,
     QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTextBrowser, QTextEdit,
@@ -476,6 +477,135 @@ def report_revisions(draft, log, rid):
     return cur, prov, applied, aside
 
 
+# ------------------------------------------------------------- pre-flight
+#
+# Each check returns (level, text): "ok", "warn" or "bad", and a plain sentence.
+# They only read - except the echo test, which plays a short tone, and only
+# when the user runs it.
+
+def _pactl_json(kind):
+    try:
+        r = subprocess.run(["pactl", "--format=json", "list", kind],
+                           capture_output=True, text=True, timeout=8)
+        return json.loads(r.stdout) if r.returncode == 0 else []
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+
+
+def _volume_pct(dev):
+    vols = [v.get("value_percent", "") for v in (dev.get("volume") or {}).values()]
+    return vols[0] if vols else "?"
+
+
+def _bt_headset(name):
+    """A Bluetooth device in headset (call) mode drops to phone quality."""
+    if not name or "bluez" not in name:
+        return None
+    mac = name.split(".")[1] if "." in name else ""
+    for card in _pactl_json("cards"):
+        if mac and mac in card.get("name", ""):
+            prof = card.get("active_profile") or ""
+            return prof if any(k in prof for k in ("headset", "hfp", "hsp")) else ""
+    return None
+
+
+def pf_device(kind, name, what):
+    dev = next((d for d in _pactl_json(kind) if d.get("name") == name), None)
+    if not dev:
+        return "bad", f"{what} not found. Pick another, or press Refresh."
+    if dev.get("mute"):
+        return "bad", f"{what} is muted. Unmute it in your sound settings."
+    spec = dev.get("sample_specification", "")
+    m = re.search(r"(\d+)ch (\d+)Hz", spec)
+    facts = (f"{int(m.group(2)) // 1000} kHz, {'mono' if m.group(1) == '1' else m.group(1) + ' channels'}, "
+             if m else "") + f"volume {_volume_pct(dev)}"
+    hs = _bt_headset(name)
+    if hs:
+        return "warn", f"Bluetooth headset mode ({hs}): phone-call quality. {facts}."
+    return "ok", facts[0].upper() + facts[1:] + "."
+
+
+def pf_voice(source, seconds=5):
+    st = mc.voice_stats(mc.capture_raw(source, seconds))
+    if st is None or st["silent"]:
+        return "bad", "Digital silence: the mic sends nothing. Is it switched on?"
+    sp, room = st["speech"], st["room"]
+    if st["clips"] > 20:
+        return "bad", f"Clipping ({st['clips']} times). Turn the mic down."
+    if sp < -45 or sp - room < 12:
+        return "warn", f"Barely heard you: speech {sp:.0f} dB, room {room:.0f} dB. Turn it up or move closer."
+    if room > -40:
+        return "warn", f"Noisy room ({room:.0f} dB); speech {sp:.0f} dB."
+    return "ok", f"Speech {sp:.0f} dB, room {room:.0f} dB: good."
+
+
+def pf_echo(source, sink):
+    try:
+        import numpy  # noqa: F401  (the matched filter needs it)
+    except ImportError:
+        return "warn", "Skipped: the echo test needs python3-numpy."
+    heard, delay, _ = mc.echo_probe(source, sink)
+    if heard:
+        return "warn", (f"Your mic hears your speakers ({delay:.1f} s late). Headphones keep "
+                        f"the meeting out of your track; meetcap marks echo in the text either way.")
+    return "ok", "Your mic does not hear your speakers."
+
+
+def pf_disk(path=None):
+    path = path or (MEETINGS if MEETINGS.exists() else Path.home())
+    free = shutil.disk_usage(path).free
+    hours = free / (2 * 16000 * 2 * 3600)       # two tracks, 16 kHz, 16-bit
+    gb = free / 1e9
+    if hours < 1:
+        return "bad", f"{gb:.1f} GB free: less than an hour of recording."
+    if hours < 4:
+        return "warn", f"{gb:.1f} GB free: about {hours:.0f} hours of recording."
+    return "ok", f"{gb:.0f} GB free: about {min(hours, 999):.0f} hours of recording."
+
+
+def pf_remote():
+    host = tx().configured_remote()
+    if not host:
+        return "ok", "Transcribes on this machine."
+    box = host.split("@")[-1]
+    cmd = ("nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -1; "
+           "curl -s -m 3 http://127.0.0.1:11434/api/tags >/dev/null && echo OLLAMA_OK")
+    try:
+        r = subprocess.run(["ssh", "-o", "ConnectTimeout=6", "-o", "BatchMode=yes", host, cmd],
+                           capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        r = None
+    if not r or r.returncode not in (0, 1) or not r.stdout.strip():
+        return "bad", f"Can't reach {box}. Transcription and reports will wait until it's back."
+    lines = r.stdout.split()
+    gpu = next((int(x) for x in lines if x.isdigit()), None)
+    reports = "OLLAMA_OK" in lines
+    busy = f"GPU {gpu}% busy" if gpu is not None else "no GPU reading"
+    if not reports:
+        return "warn", f"{box} is up ({busy}), but Ollama isn't answering: no reports."
+    if gpu is not None and gpu > 50:
+        return "warn", f"{box} is busy ({busy}); transcription may be slow. Ollama answering."
+    return "ok", f"{box} is ready: {busy}, Ollama answering."
+
+
+class Preflight(QThread):
+    """Runs the checks one by one off the window's thread."""
+    row = pyqtSignal(str, str, str)
+
+    def __init__(self, steps):
+        super().__init__()
+        self.steps = steps                 # [(key, busy text, function)]
+
+    def run(self):
+        for key, busy, fn in self.steps:
+            self.row.emit(key, "busy", busy)
+            try:
+                level, text = fn()
+            except Exception as e:          # a check that breaks says so
+                level, text = "bad", f"Check failed: {e}"
+            self.row.emit(key, level, text)
+
+
 def transcriber():
     """The transcribe entry point that knows which python has whisper."""
     return shutil.which("meetcap-transcribe") or str(HERE / "meetcap-transcribe")
@@ -901,6 +1031,7 @@ class MeetcapWindow(QMainWindow):
         rv = QVBoxLayout(rec_page)
         rv.setContentsMargins(0, 0, 0, 0)
         rv.addWidget(self._record_card())
+        rv.addWidget(self._preflight_card())
         rv.addStretch(1)
         self.pages.addWidget(rec_page)
         self.pages.addWidget(self._library_panel())
@@ -1065,6 +1196,85 @@ class MeetcapWindow(QMainWindow):
         self.rec_status.setObjectName("muted")
         v.addWidget(self.rec_status)
         return card
+
+    PF_ROWS = [("mic", "Microphone"), ("voice", "Your voice"), ("output", "Meeting audio"),
+               ("echo", "Echo"), ("disk", "Disk space"), ("remote", "Transcribing machine")]
+
+    def _preflight_card(self):
+        card = Card()
+        v = QVBoxLayout(card)
+        v.setContentsMargins(20, 16, 20, 18)
+        v.setSpacing(10)
+        head = QHBoxLayout()
+        head.addWidget(self._label("BEFORE THE MEETING", "h"))
+        head.addStretch(1)
+        self.pf_echo = QCheckBox("Include the echo test (plays a short tone)")
+        self.pf_echo.setChecked(True)
+        head.addWidget(self.pf_echo)
+        self.pf_btn = QPushButton("Run pre-flight check")
+        self.set_icon(self.pf_btn, "list-checks")
+        self.pf_btn.clicked.connect(self.run_preflight)
+        head.addWidget(self.pf_btn)
+        v.addLayout(head)
+        self.pf = {}
+        for key, title in self.PF_ROWS:
+            row = QHBoxLayout()
+            dot = QLabel("\u25cf")
+            dot.setFixedWidth(16)
+            dot.setStyleSheet("color: #6b7178;")
+            row.addWidget(dot)
+            name = QLabel(title)
+            name.setMinimumWidth(170)
+            name.setStyleSheet("font-weight: 600;")
+            row.addWidget(name)
+            text = QLabel("Not checked yet.")
+            text.setObjectName("muted")
+            text.setWordWrap(True)
+            row.addWidget(text, 1)
+            if key == "mic":
+                for label, delta in (("\u22123 dB", "-3dB"), ("+3 dB", "+3dB")):
+                    b = QPushButton(label)
+                    b.setObjectName("row")
+                    b.setToolTip("Changes this microphone's level for every app, the meeting app included.")
+                    b.clicked.connect(lambda _=False, d=delta: self.mic_gain(d))
+                    row.addWidget(b)
+            v.addLayout(row)
+            self.pf[key] = (dot, text)
+        return card
+
+    def _pf_show(self, key, level, text):
+        dot, lbl = self.pf[key]
+        col = {"ok": "#4fbe63", "warn": "#e0a53f", "bad": "#e2564a"}.get(level, "#6b7178")
+        dot.setStyleSheet(f"color: {col};")
+        lbl.setText(text)
+
+    def run_preflight(self):
+        if getattr(self, "pf_thread", None) and self.pf_thread.isRunning():
+            return
+        mic, sink = self.selected_mic(), self.selected_output()
+        steps = [("mic", "Reading the microphone\u2026", lambda: pf_device("sources", mic, "The microphone")),
+                 ("voice", "Say a sentence or two now\u2026", lambda: pf_voice(mic)),
+                 ("output", "Reading the output\u2026", lambda: pf_device("sinks", sink, "The output"))]
+        if self.pf_echo.isChecked():
+            steps.append(("echo", "Playing a short tone\u2026", lambda: pf_echo(mic, sink)))
+        else:
+            self._pf_show("echo", "idle", "Not run.")
+        steps += [("disk", "Checking space\u2026", pf_disk),
+                  ("remote", "Asking the transcribing machine\u2026", pf_remote)]
+        self.pf_btn.setEnabled(False)
+        self.pf_thread = Preflight(steps)
+        self.pf_thread.row.connect(self._pf_show)
+        self.pf_thread.finished.connect(lambda: self.pf_btn.setEnabled(True))
+        self.pf_thread.start()
+
+    def mic_gain(self, delta):
+        """Mic level up or down. This is the system's setting, shared by every
+        app - turning down a clipping mic helps the meeting app too."""
+        mic = self.selected_mic()
+        if not mic:
+            return
+        subprocess.run(["pactl", "set-source-volume", mic, delta], capture_output=True, timeout=5)
+        self._pf_show("mic", *pf_device("sources", mic, "The microphone"))
 
     def _label(self, text, obj="muted"):
         lbl = QLabel(text)

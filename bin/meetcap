@@ -439,6 +439,98 @@ def peak_of(source, seconds):
     return float(m.group(1)) if m else None
 
 
+def capture_raw(source, seconds, rate=16000):
+    """Mono 16-bit samples from a source, first second thrown away for the
+    same reason as peak_of: a waking source pops at full scale."""
+    import array
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "pulse",
+           "-i", source, "-t", str(seconds + 1), "-af", "atrim=start=1",
+           "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"]
+    r = subprocess.run(cmd, capture_output=True, timeout=seconds + 15)
+    samples = array.array("h")
+    samples.frombytes(r.stdout[: len(r.stdout) // 2 * 2])
+    return samples
+
+
+def voice_stats(samples, rate=16000):
+    """What a pre-meeting listen tells you, from samples of you talking:
+    speech level and room noise (dBFS, from 50 ms frames), peak, and how many
+    samples hit the ceiling. None if nothing was captured."""
+    import math
+    if not samples:
+        return None
+    n = rate // 20
+    frames = []
+    for i in range(0, len(samples) - n + 1, n):
+        chunk = samples[i:i + n]
+        rms = math.sqrt(sum(x * x for x in chunk) / n)
+        frames.append(-120.0 if rms < 1 else 20 * math.log10(rms / 32768))
+    frames.sort()
+    peak = max(abs(x) for x in samples)
+    return {"speech": frames[int(len(frames) * 0.95)] if frames else -120.0,
+            "room": frames[int(len(frames) * 0.10)] if frames else -120.0,
+            "peak": -120.0 if peak == 0 else 20 * math.log10(peak / 32768),
+            "clips": sum(1 for x in samples if abs(x) >= 32600),
+            "silent": peak == 0}
+
+
+def chirp(rate=16000, seconds=0.8, f0=400.0, f1=3000.0, level=0.3):
+    """A short rising tone for the echo test, as 16-bit samples."""
+    import array, math
+    n = int(rate * seconds)
+    out = array.array("h")
+    for i in range(n):
+        t = i / rate
+        phase = 2 * math.pi * (f0 * t + (f1 - f0) * t * t / (2 * seconds))
+        fade = min(1.0, i / (rate * 0.02), (n - i) / (rate * 0.02))
+        out.append(int(32767 * level * fade * math.sin(phase)))
+    return out
+
+
+def find_echo(recording, probe, rate=16000):
+    """Is the probe tone in the recording, and how far in? A matched filter
+    (numpy): returns (heard, seconds_in, strength) where strength is how far
+    the best match stands above the typical one."""
+    import numpy as np
+    rec = np.asarray(recording, dtype=np.float64)
+    pr = np.asarray(probe, dtype=np.float64)
+    if len(rec) < len(pr) + 1:
+        return False, 0.0, 0.0
+    corr = np.abs(np.correlate(rec, pr, mode="valid"))
+    i = int(np.argmax(corr))
+    typical = float(np.median(corr)) or 1.0
+    strength = float(corr[i]) / typical
+    return strength > 12, i / rate, strength
+
+
+def echo_probe(source, sink, rate=16000):
+    """Play the chirp on the output while listening on the mic. Plays a sound
+    out loud, so only on the user's say-so. Returns (heard, delay_s, strength)."""
+    import tempfile, threading, time, wave
+    probe = chirp(rate)
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        path = f.name
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+        w.writeframes(probe.tobytes())
+    started = {}
+
+    def play():
+        time.sleep(1.6)                  # after the discarded first second
+        started["t"] = time.time()
+        subprocess.run(["paplay", "--device", sink, path], capture_output=True, timeout=10)
+
+    t = threading.Thread(target=play)
+    t0 = time.time() + 1.0               # capture_raw drops its first second
+    t.start()
+    rec = capture_raw(source, 2.4, rate)
+    t.join()
+    os.unlink(path)
+    heard, at, strength = find_echo(rec, probe, rate)
+    delay = at - (started.get("t", t0) - t0)
+    return heard, max(0.0, delay), strength
+
+
 def verdict(peak):
     if peak is None:
         return "NO SIGNAL - ffmpeg captured nothing"
