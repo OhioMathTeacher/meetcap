@@ -1330,17 +1330,48 @@ class MeetcapWindow(QMainWindow):
         cur = self.current_recording()
         if cur and cur["stem"] == done:
             self.render_transcript(cur)
-        # Cancel stops the running job only; the queue carries on.
+        # Cancel stops the running job only; the queue carries on. The next
+        # job starts before any question, so an answer never holds it up.
+        started = False
         while self.tr_queue:
             stem, model = self.tr_queue.pop(0)
             rec = next((r for r in self.all_rows if r["stem"] == stem), None)
             if rec:
                 self._start_transcription(rec, model)
                 self._show_queue()
-                return
-        self._update_tr_btn()
-        self._fill_table()
-        self.status.setText(msg)
+                started = True
+                break
+        if not started:
+            self._update_tr_btn()
+            self._fill_table()
+            self.status.setText(msg)
+        if code == 0 and not self.tr_cancelled:
+            self.offer_remote_cleanup(done)
+
+    def offer_remote_cleanup(self, stem):
+        """Transcribed on another box? Ask - never assume - whether to remove
+        its copies there. The originals here are not touched either way."""
+        try:
+            host = load_cli("meetcap-transcribe").configured_remote()
+        except Exception:
+            host = None
+        rec = next((r for r in self.all_rows if r["stem"] == stem), None)
+        if not host or not rec or not rec["transcript"]:
+            return
+        box = host.split("@")[-1]
+        ans = QMessageBox.question(
+            self, "meetcap",
+            f"\u201c{rec['name']}\u201d was transcribed on {box}, which still has "
+            f"a copy of its audio and transcript.\n\nRemove those copies from "
+            f"{box}? The recording and transcript here are kept.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        r = subprocess.run([transcriber(), "clean-remote", str(rec["audio"])],
+                           capture_output=True, text=True, timeout=60)
+        self.status.setText(f"Removed the copies from {box}." if r.returncode == 0
+                            else f"Could not remove the copies from {box}.")
 
     # ------------------------------------------------------------- library
 

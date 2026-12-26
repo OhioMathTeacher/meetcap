@@ -17,10 +17,12 @@ import bisect
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections import Counter
 from datetime import timedelta
 from pathlib import Path
@@ -479,7 +481,16 @@ def die(msg):
     sys.exit(1)
 
 
-def run_remote(host, audio_paths, model, language, you, them, keep_echo=False):
+def remove_remote_copies(host, names, remote_dir="meetcap-remote"):
+    """Remove exactly these files from the remote box's working folder - by
+    name, no globs. Only ever on the user's say-so."""
+    targets = " ".join(shlex.quote(f"{remote_dir}/{n}") for n in names)
+    r = subprocess.run(["ssh", host, f"rm -f -- {targets}"], check=False)
+    return r.returncode == 0
+
+
+def run_remote(host, audio_paths, model, language, you, them, keep_echo=False,
+               remove_remote=False):
     """Transcribe on another machine: copy up, run there, copy the results back.
 
     This is the point of keeping the backend abstract - record on whatever box
@@ -521,11 +532,50 @@ def run_remote(host, audio_paths, model, language, you, them, keep_echo=False):
         die(f"remote transcription failed on {host} (is meetcap installed there?)")
 
     outdir = audio_paths[0].parent
-    for suffix in ("-transcript.md", "-transcript.json"):
+    asked = time.time() - 2          # a fresh copy is newer than this
+    suffixes = ("-transcript.md", "-transcript.json")
+    for suffix in suffixes:
         subprocess.run(["scp", "-q", f"{host}:{remote_dir}/{stem}{suffix}",
                         str(outdir)], check=False)
+    back = [outdir / f"{stem}{sfx}" for sfx in suffixes]
+    if not all(b.exists() and b.stat().st_size > 0 and b.stat().st_mtime >= asked
+               for b in back):
+        die(f"the transcript did not come back from {host}; its copies are "
+            f"still there in ~/{remote_dir}")
     print(f"\nBrought the transcript back to {outdir}")
+
+    # The copies there were only for the job, but removing them is the
+    # user's choice: kept unless asked (--remove-remote, clean-remote, or the
+    # app's question once the transcript is back).
+    names = [p.name for p in audio_paths] + [f"{stem}{sfx}" for sfx in suffixes]
+    if not remove_remote:
+        print(f"Kept the copies on {host} in ~/{remote_dir}. To remove them: "
+              f"meetcap-transcribe clean-remote {audio_paths[0]}")
+    elif remove_remote_copies(host, names, remote_dir):
+        print(f"Removed the audio and transcript copies from {host}.")
+    else:
+        print(f"Could not remove the copies from {host}; they are in ~/{remote_dir}.")
     return True
+
+
+def cmd_clean_remote(args):
+    """Remove one recording's copies from the remote box, once its transcript
+    is safely here."""
+    src = Path(args.file).expanduser().resolve()
+    stem = re.sub(r"-(mic|remote|transcript)$", "", src.stem)
+    local = [src.with_name(f"{stem}-transcript{sfx}") for sfx in (".md", ".json")]
+    if not all(x.exists() and x.stat().st_size > 0 for x in local):
+        die("its transcript is not here yet, so the remote copies are kept")
+    host = args.remote or configured_remote()
+    if not host:
+        die("no remote is configured (~/.config/meetcap/remote)")
+    audio = sorted(src.parent.glob(f"{stem}-mic.*")) + sorted(src.parent.glob(f"{stem}-remote.*"))
+    names = [a.name for a in audio if a.suffix in (".wav", ".flac")] \
+        + [f"{stem}-transcript.md", f"{stem}-transcript.json"]
+    if remove_remote_copies(host, names):
+        print(f"Removed {stem}'s copies from {host}.")
+    else:
+        die(f"could not remove the copies from {host}")
 
 
 # ---------------------------------------------------------------- commands
@@ -592,7 +642,7 @@ def cmd_run(args):
                       src.with_name(f"{stem_}-remote{src.suffix}")]
         files = [c for c in candidates if c.exists()] or [src]
         run_remote(host, files, args.model, args.language,
-                   args.you, args.them, args.keep_echo)
+                   args.you, args.them, args.keep_echo, args.remove_remote)
         return
 
     model = args.model
@@ -696,6 +746,9 @@ def main():
                    help="transcribe on this machine even if a remote is configured")
     r.add_argument("--force", action="store_true",
                    help="run even if the model looks too big for this machine")
+    r.add_argument("--remove-remote", action="store_true",
+                   help="once the transcript is back, remove the audio and "
+                        "transcript copies from the remote box (kept otherwise)")
     r.add_argument("--keep-echo", action="store_true",
                    help="keep mic-track lines that are the meeting heard "
                         "through the speakers")
@@ -705,8 +758,14 @@ def main():
     d.add_argument("transcript", help="a -transcript.json (or its .md)")
     d.add_argument("--you", default="You", help="label of the mic track")
 
+    c = sub.add_parser("clean-remote", help="remove a recording's copies from "
+                                            "the remote box, once its transcript is here")
+    c.add_argument("file", help="the recording's -mic.wav or -transcript.md")
+    c.add_argument("--remote", metavar="USER@HOST", help="default: ~/.config/meetcap/remote")
+
     args = ap.parse_args()
-    {"probe": cmd_probe, "run": cmd_run, "dedupe": cmd_dedupe}[args.cmd](args)
+    {"probe": cmd_probe, "run": cmd_run, "dedupe": cmd_dedupe,
+     "clean-remote": cmd_clean_remote}[args.cmd](args)
 
 
 class Cancelled(Exception):
