@@ -246,12 +246,14 @@ def transcript_html(md):
 TIMESTAMP = r"\[((?:\d+:)?\d{1,2}:\d{2})\]"
 
 
-def report_html(md, prov=None):
+def report_html(md, prov=None, printing=False):
     """A report as HTML: its [m:ss] timestamps become links that play the
     recording from there, so each line can be checked against the audio."""
     import html as _html
     import re
-    c = VIEW[THEME]
+    c = dict(VIEW[THEME])
+    if printing:
+        c.update(ink="#111111", head="#000000", muted="#555555", who="#1a4f8a")
 
     def secs(ts):
         n = 0
@@ -262,6 +264,8 @@ def report_html(md, prov=None):
     def inline(text):
         text = _html.escape(text)
         text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+        if printing:                    # on paper a timestamp is a reference
+            return re.sub(TIMESTAMP, r"(\1)", text)
         return re.sub(TIMESTAMP, lambda m: (
             f"<a href='t:{secs(m.group(1))}' style='color:{c['who']};"
             f"text-decoration:none;'>[{m.group(1)}]</a>"), text)
@@ -272,6 +276,8 @@ def report_html(md, prov=None):
         if not e:
             return body
         tip = _html.escape(correction_note(e), quote=True)
+        if printing:
+            return f"{body} <span style='color:{c['muted']};font-size:9px;'>(corrected)</span>"
         return (f"<span title=\"{tip}\" style='text-decoration:underline dotted;'>{body}</span>"
                 f"<span title=\"{tip}\" style='color:{c['muted']};font-size:11px;'>"
                 f"&nbsp;&nbsp;\u270e corrected</span>")
@@ -1203,7 +1209,7 @@ class MeetcapWindow(QMainWindow):
         self.pdf_btn = QPushButton("Export PDF")
         self.pdf_btn.setObjectName("row")
         self.set_icon(self.pdf_btn, "file-down", "row")
-        self.pdf_btn.setToolTip("Save this transcript as a PDF")
+        self.pdf_btn.setToolTip("Save what is on screen as a PDF, to send")
         self.pdf_btn.setEnabled(False)
         self.pdf_btn.clicked.connect(self.export_pdf)
         top.addWidget(self.pdf_btn)
@@ -2057,6 +2063,13 @@ class MeetcapWindow(QMainWindow):
 
     # -------------------------------------------------------- corrections
 
+    @staticmethod
+    def transcript_model(rec):
+        try:
+            return json.loads(rec["segments"].read_text()).get("model") or ""
+        except (OSError, ValueError, AttributeError):
+            return ""
+
     def remember_fingerprint(self, rec, key, fp):
         fps = dict(rec["meta"].get("fingerprints") or {})
         fps[key] = fp
@@ -2321,6 +2334,9 @@ class MeetcapWindow(QMainWindow):
         self.orig_btn.blockSignals(False)
         if segs:
             sub = rec["when"].strftime("%Y-%m-%d %H:%M")
+            made = self.transcript_model(rec)
+            if made:
+                sub += f"   \u00b7   Transcribed by Whisper {made}"
             if self.cur_applied:
                 sub += "   \u00b7   " + tx().corrected_by(self.cur_applied)
             if self.show_original:
@@ -2740,8 +2756,63 @@ class MeetcapWindow(QMainWindow):
 
     # ----------------------------------------------------------------- pdf
 
+    def _save_pdf(self, doc, out):
+        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+        printer.setOutputFileName(out)
+        doc.setPageSize(printer.pageRect(QPrinter.Unit.Point).size())
+        doc.print(printer)
+        self.status.setText(f"Saved {Path(out).name}")
+
+    def export_report_pdf(self, rec, path):
+        """The report as corrected, for sending: timestamps as plain (m:ss)
+        references, corrected lines marked, and every correction listed."""
+        import difflib, html as _html
+        rid = self.report_id(path, rec)
+        out, _ = QFileDialog.getSaveFileName(
+            self, "Export report as PDF",
+            str(Path.home() / f"{rec['stem']}-report-{rid}.pdf"), "PDF (*.pdf)")
+        if not out:
+            return
+        if not out.lower().endswith(".pdf"):
+            out += ".pdf"
+        draft = path.read_text()
+        cur, prov, applied, _ = report_revisions(draft, tx().load_edits(MEETINGS, rec["stem"]), rid)
+        lines = cur.splitlines()
+        if applied:
+            at = next((k for k, l in enumerate(lines) if l.startswith("*") and l.endswith("*")), 0)
+            lines.insert(at + 1, f"*{tx().corrected_by(applied)}*")
+            prov = prov[:at + 1] + [None] + prov[at + 1:]
+        html = report_html("\n".join(lines), prov, printing=True)
+        if applied:
+            parts = ["<div style='font-family:sans-serif;color:#111;margin-top:18px;'>"
+                     "<div style='font-weight:bold;font-size:14px;'>Corrections</div>"]
+            for e in applied:
+                gone, came = [], []
+                for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+                        None, e["before"].splitlines(), e["after"].splitlines()).get_opcodes():
+                    if tag != "equal":
+                        gone += e["before"].splitlines()[i1:i2]
+                        came += e["after"].splitlines()[j1:j2]
+                when = (e.get("at") or "").replace("T", " ")
+                parts.append(f"<p style='font-size:10px;margin:6px 0 0 0;'>{_html.escape(e.get('by', '?'))}, "
+                             f"{when}{'; ' + _html.escape(e['note']) if e.get('note') else ''}</p>")
+                import re
+                plain = lambda t: _html.escape(re.sub(TIMESTAMP, r"(\1)", t.strip()).removeprefix("- "))
+                for g in gone:
+                    parts.append(f"<p style='font-size:10px;margin:0 0 0 12px;color:#555;'>was: {plain(g)}</p>")
+                for c_ in came:
+                    parts.append(f"<p style='font-size:10px;margin:0 0 0 12px;'>now: {plain(c_)}</p>")
+            parts.append("</div>")
+            html += "".join(parts)
+        doc = QTextDocument()
+        doc.setHtml(html)
+        self._save_pdf(doc, out)
+
     def export_pdf(self):
         rec = self.current_recording()
+        if rec and self.showing_report and Path(self.showing_report).exists():
+            return self.export_report_pdf(rec, Path(self.showing_report))
         if not rec or not rec["transcript"]:
             return
         default = str(Path.home() / f"{rec['stem']}-transcript.pdf")
@@ -2758,6 +2829,9 @@ class MeetcapWindow(QMainWindow):
         segs = self.load_segments(rec)
         self.show_original = keep
         when = rec["when"].strftime("%A %d %B %Y, %H:%M")
+        made = self.transcript_model(rec)
+        if made:
+            when += f"   \u00b7   Transcribed by Whisper {made}"
         names = rec["meta"].get("speakers") or {}
         if segs:
             if self.cur_applied:
