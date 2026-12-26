@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""meetcap-report - draft reports from a transcript, by a local model.
+
+The model runs under Ollama on the machine that transcribes (the host in
+~/.config/meetcap/remote), reached through ssh and curl on that machine's own
+loopback - so no port is opened and the transcript never leaves your machines.
+With no remote configured, it asks the Ollama on this machine.
+
+Nothing about the model is fixed here: the list comes from Ollama, the default
+is whichever one you last chose, and the kinds of report are prompt files you
+can edit or add to in ~/.config/meetcap/reports/.
+
+    meetcap-report types                        # the kinds of report
+    meetcap-report models                       # what Ollama has; * = default
+    meetcap-report set-model qwen3.8:27b        # change the default
+    meetcap-report run <transcript.json> --type decisions [--model M]
+
+A report is a draft. Every line carries a timestamp so it can be checked
+against the recording, and the header says so.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CONF = Path.home() / ".config" / "meetcap"
+REPORTS = CONF / "reports"              # the user's prompt files
+MODEL_FILE = CONF / "report-model"      # the user's default model
+STARTERS = HERE.parent / "reports"      # copied to REPORTS on first use
+FIRST_CHOICE = "qwen3.8:27b"            # only until a model has been chosen
+OLLAMA = os.environ.get("MEETCAP_OLLAMA", "http://127.0.0.1:11434")
+MERGE_MARK = "--- merge ---"
+
+
+def die(msg):
+    print(f"meetcap-report: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def host():
+    """The transcribing box, read the same way the transcriber reads it."""
+    import importlib.util
+    try:
+        loader = SourceFileLoader("meetcap_transcribe", str(HERE / "meetcap-transcribe"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        return mod.configured_remote()
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------------ ollama
+
+def ollama(path, body=None, timeout=1800):
+    """GET (body None) or POST to Ollama, here or on the remote box."""
+    h = host()
+    url = f"{OLLAMA}{path}"
+    data = None if body is None else json.dumps(body)
+    if h:
+        cmd = f"curl -s --max-time {timeout} {url}" + ("" if data is None else " -d @-")
+        r = subprocess.run(["ssh", h, cmd], input=data, capture_output=True, text=True)
+        if r.returncode != 0 or not r.stdout.strip():
+            die(f"could not reach Ollama on {h} ({url})")
+        out = r.stdout
+    else:
+        req = urllib.request.Request(url, data=None if data is None else data.encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                out = resp.read().decode()
+        except OSError as e:
+            die(f"could not reach Ollama at {url}: {e}")
+    d = json.loads(out)
+    if isinstance(d, dict) and d.get("error"):
+        die(d["error"])
+    return d
+
+
+def installed_models():
+    return sorted(m["name"] for m in ollama("/api/tags").get("models", [])
+                  if "embed" not in m["name"])      # embedding models cannot write
+
+
+def default_model(models=None):
+    try:
+        chosen = MODEL_FILE.read_text().strip()
+    except OSError:
+        chosen = ""
+    if chosen:
+        return chosen
+    models = models if models is not None else installed_models()
+    return FIRST_CHOICE if FIRST_CHOICE in models else (models[0] if models else FIRST_CHOICE)
+
+
+def generate(model, prompt, num_ctx):
+    d = ollama("/api/generate", {"model": model, "prompt": prompt, "stream": False,
+                                 "think": False,
+                                 "options": {"temperature": 0.2, "num_ctx": num_ctx}})
+    return (d.get("response") or "").strip()
+
+
+# --------------------------------------------------------------- the prompts
+
+def ensure_prompts():
+    """First use copies the starter prompts where the user can edit them.
+    After that the folder is the user's: nothing is added back."""
+    if not REPORTS.is_dir() and STARTERS.is_dir():
+        REPORTS.mkdir(parents=True, exist_ok=True)
+        for f in STARTERS.glob("*.md"):
+            shutil.copy(f, REPORTS / f.name)
+
+
+def load_type(path):
+    """A prompt file: '# Title' first, the per-piece prompt, then a line
+    '--- merge ---' and the prompt that combines the pieces."""
+    text = path.read_text()
+    first, _, rest = text.partition("\n")
+    title = first[2:].strip() if first.startswith("# ") else path.stem
+    piece, mark, merge = rest.partition(MERGE_MARK)
+    if "{text}" not in piece:
+        die(f"{path} needs {{text}} in its prompt")
+    if mark and "{lists}" not in merge:
+        die(f"{path} needs {{lists}} after '{MERGE_MARK}'")
+    return {"id": path.stem, "title": title, "piece": piece.strip(),
+            "merge": merge.strip() if mark else ""}
+
+
+def types():
+    ensure_prompts()
+    return [load_type(p) for p in sorted(REPORTS.glob("*.md"))]
+
+
+# --------------------------------------------------------------- transcript
+
+def mmss(t):
+    t = int(t)
+    return f"{t // 3600}:{t % 3600 // 60:02d}:{t % 60:02d}" if t >= 3600 else f"{t // 60}:{t % 60:02d}"
+
+
+def turns(src):
+    """Speaker turns with names applied and echo left out."""
+    stem = src.name.removesuffix("-transcript.json")
+    meta_path = src.with_name(f"{stem}.json")
+    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+    names = meta.get("speakers") or {}
+    out = []
+    for s in json.loads(src.read_text()).get("segments") or []:
+        text = (s.get("text") or "").strip()
+        if s.get("echo") or not text:
+            continue
+        who = names.get(s.get("speaker")) or s.get("speaker") or "?"
+        if out and out[-1][1] == who and s["start"] - out[-1][3] < 8:
+            out[-1][2] += " " + text
+            out[-1][3] = s["end"]
+        else:
+            out.append([s["start"], who, text, s["end"]])
+    return out, meta, stem
+
+
+def pieces(ts, seconds):
+    out, cur, start = [], [], 0
+    for t in ts:
+        if cur and t[0] - start >= seconds:
+            out.append(cur)
+            cur = []
+        if not cur:
+            start = t[0]
+        cur.append(t)
+    return out + ([cur] if cur else [])
+
+
+# ------------------------------------------------------------------ commands
+
+def cmd_types(args):
+    ts = types()
+    if args.json:
+        print(json.dumps([{"id": t["id"], "title": t["title"]} for t in ts]))
+    else:
+        for t in ts:
+            print(f"{t['id']:<16} {t['title']}")
+        print(f"\n(prompt files in {REPORTS})")
+
+
+def cmd_models(args):
+    ms = installed_models()
+    d = default_model(ms)
+    if args.json:
+        print(json.dumps({"models": ms, "default": d}))
+    else:
+        for m in ms:
+            print(("* " if m == d else "  ") + m)
+
+
+def cmd_set_model(args):
+    CONF.mkdir(parents=True, exist_ok=True)
+    MODEL_FILE.write_text(args.model + "\n")
+    print(f"Default report model: {args.model}")
+
+
+def cmd_run(args):
+    src = Path(args.transcript).expanduser().resolve()
+    if src.suffix == ".md":
+        src = src.with_suffix(".json")
+    if not src.exists():
+        die(f"{src} not found (reports need the -transcript.json)")
+    kind = next((t for t in types() if t["id"] == args.type), None)
+    if not kind:
+        die(f"no report type '{args.type}' in {REPORTS}")
+    model = args.model or default_model()
+    ts, meta, stem = turns(src)
+    if not ts:
+        die("the transcript is empty")
+    names = ", ".join(dict.fromkeys(t[1] for t in ts))
+    parts = pieces(ts, args.chunk_minutes * 60)
+    t0 = time.time()
+    results = []
+    for i, p in enumerate(parts, 1):
+        print(f"{kind['title']}: piece {i} of {len(parts)} with {model}…", flush=True)
+        text = "\n".join(f"[{mmss(a)}] {who}: {txt}" for a, who, txt, _ in p)
+        prompt = (kind["piece"].replace("{names}", names)
+                  .replace("{span}", f"{mmss(p[0][0])} to {mmss(p[-1][3])}")
+                  .replace("{text}", text))
+        results.append(generate(model, prompt, args.num_ctx))
+    if len(results) > 1 and kind["merge"]:
+        print(f"{kind['title']}: combining the pieces…", flush=True)
+        body = generate(model, kind["merge"].replace("{names}", names)
+                        .replace("{lists}", "\n\n".join(results)), args.num_ctx)
+    else:
+        body = "\n\n".join(results)
+    title = meta.get("name") or stem
+    out = src.with_name(f"{stem}-report-{kind['id']}.md")
+    out.write_text(
+        f"# {kind['title']}: {title}\n\n"
+        f"*Draft by {model}, {datetime.now():%Y-%m-%d %H:%M}, from the transcript "
+        f"({len(parts)} piece{'s' if len(parts) != 1 else ''}, {time.time() - t0:.0f} s). "
+        f"Check each line against the recording before relying on it.*\n\n{body}\n")
+    print(f"Wrote {out}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="meetcap-report")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("types", help="the kinds of report (prompt files)")
+    t.add_argument("--json", action="store_true")
+    m = sub.add_parser("models", help="models Ollama has; * marks the default")
+    m.add_argument("--json", action="store_true")
+    s = sub.add_parser("set-model", help="make a model the default")
+    s.add_argument("model")
+    r = sub.add_parser("run", help="write a report for a transcript")
+    r.add_argument("transcript", help="a -transcript.json (or its .md)")
+    r.add_argument("--type", required=True, help="a report type id (see 'types')")
+    r.add_argument("--model", help="default: the one chosen last (see 'models')")
+    r.add_argument("--chunk-minutes", type=int, default=20,
+                   help="long meetings go to the model in pieces this long (default 20)")
+    r.add_argument("--num-ctx", type=int, default=16384,
+                   help="the model's context window in tokens (default 16384)")
+    args = ap.parse_args()
+    {"types": cmd_types, "models": cmd_models, "set-model": cmd_set_model,
+     "run": cmd_run}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

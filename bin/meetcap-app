@@ -22,7 +22,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import (Qt, QEvent, QFileSystemWatcher, QProcess, QRectF,
                           QTimer, QUrl)
-from PyQt6.QtGui import (QColor, QPainter, QPainterPath, QPen, QPixmap,
+from PyQt6.QtGui import (QColor, QDesktopServices, QPainter, QPainterPath, QPen, QPixmap,
                          QTextCharFormat, QTextCursor, QTextDocument,
                          QTextOption)
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -30,7 +30,7 @@ from PyQt6.QtPrintSupport import QPrinter
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QFrame, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QSlider,
+    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QSlider,
     QSplitter, QTableWidget, QTableWidgetItem, QTextBrowser, QTextEdit,
     QVBoxLayout, QWidget,
 )
@@ -151,6 +151,53 @@ def transcript_html(md):
         else:
             out.append(f"<p style='color:{c['ink']};margin:4px 0 0 0;'>"
                        f"{_html.escape(line)}</p>")
+    out.append("</div>")
+    return "\n".join(out)
+
+
+TIMESTAMP = r"\[((?:\d+:)?\d{1,2}:\d{2})\]"
+
+
+def report_html(md):
+    """A report as HTML: its [m:ss] timestamps become links that play the
+    recording from there, so each line can be checked against the audio."""
+    import html as _html
+    import re
+    c = VIEW[THEME]
+
+    def secs(ts):
+        n = 0
+        for part in ts.split(":"):
+            n = n * 60 + int(part)
+        return n
+
+    def inline(text):
+        text = _html.escape(text)
+        text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+        return re.sub(TIMESTAMP, lambda m: (
+            f"<a href='t:{secs(m.group(1))}' style='color:{c['who']};"
+            f"text-decoration:none;'>[{m.group(1)}]</a>"), text)
+
+    out = [f"<div style='font-family:sans-serif;color:{c['ink']};'>"]
+    for raw in md.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        indent = (len(raw) - len(raw.lstrip(" "))) // 2
+        if line.startswith("# "):
+            out.append(f"<div style='font-size:19px;font-weight:bold;color:{c['head']};"
+                       f"padding-bottom:4px;'>{_html.escape(line[2:])}</div>")
+        elif line.startswith("#"):
+            out.append(f"<div style='font-weight:bold;color:{c['head']};margin-top:14px;'>"
+                       f"{inline(line.lstrip('#').strip())}</div>")
+        elif line.startswith("*") and line.endswith("*") and not line.startswith("**"):
+            out.append(f"<div style='color:{c['muted']};font-size:12px;padding-bottom:12px;'>"
+                       f"{_html.escape(line.strip('*'))}</div>")
+        elif line.startswith(("- ", "* ")):
+            out.append(f"<p style='margin:8px 0 0 {12 + indent * 18}px;'>&bull;&nbsp;{inline(line[2:])}</p>")
+        else:
+            out.append(f"<p style='margin:3px 0 0 {24 + indent * 18}px;color:{c['muted']};'>"
+                       f"{inline(line)}</p>")
     out.append("</div>")
     return "\n".join(out)
 
@@ -496,6 +543,10 @@ class MeetcapWindow(QMainWindow):
         self.tr_stem = None      # the recording being transcribed now
         self.tr_queue = []       # [(stem, model)] waiting their turn
         self.tr_cancelled = False
+        self.rp_proc = None      # a report being written
+        self.rp_out = None
+        self.rp_info = None      # (time, types, models, default), cached briefly
+        self.showing_report = None
         self.started_at = None
 
         root = QWidget()
@@ -789,11 +840,25 @@ class MeetcapWindow(QMainWindow):
         self.speakers_btn.setEnabled(False)
         self.speakers_btn.clicked.connect(self.edit_speakers)
         top.addWidget(self.speakers_btn)
+        self.back_btn = QPushButton("Transcript")
+        self.back_btn.setObjectName("row")
+        self.back_btn.setToolTip("Back to the transcript")
+        self.back_btn.hide()
+        self.back_btn.clicked.connect(lambda: self.redraw(self.current_recording(), report=False))
+        top.addWidget(self.back_btn)
+        self.reports_btn = QPushButton("Reports \u25be")
+        self.reports_btn.setObjectName("row")
+        self.reports_btn.setToolTip("Draft reports from this transcript, by a local model")
+        self.reports_menu = QMenu(self)
+        self.reports_menu.aboutToShow.connect(self.build_reports_menu)
+        self.reports_btn.setMenu(self.reports_menu)
+        top.addWidget(self.reports_btn)
         v.addLayout(top)
         self.viewer = QTextBrowser()
         self.viewer.setToolTip("Click a word to play from there")
         self.viewer.viewport().installEventFilter(self)
-        self.viewer.setOpenExternalLinks(True)
+        self.viewer.setOpenLinks(False)      # report timestamps play; web links open
+        self.viewer.anchorClicked.connect(self._link)
         self.viewer.setWordWrapMode(QTextOption.WrapMode.WordWrap)
 
         self.viewer.setMarkdown(
@@ -1550,7 +1615,7 @@ class MeetcapWindow(QMainWindow):
         rec["name"] = name
         self.rewrite_markdown(rec)
         if rec is self.current_recording():
-            self.render_transcript(rec, keep_scroll=True)
+            self.redraw(rec)
         self.status.setText(f"Renamed to \u201c{name}\u201d. The files keep their dated names.")
 
     def speaker_labels(self, rec):
@@ -1594,7 +1659,7 @@ class MeetcapWindow(QMainWindow):
             self.status.setText(f"Could not save the names: {e}")
             return
         self.rewrite_markdown(rec)
-        self.render_transcript(rec, keep_scroll=True)
+        self.redraw(rec)
         self.status.setText("Speakers named.")
 
     def _row_actions(self, i, rec):
@@ -1655,6 +1720,8 @@ class MeetcapWindow(QMainWindow):
         rename, a theme change or a rescan does not stop playback."""
         bar = self.viewer.verticalScrollBar()
         was = bar.value()
+        self.showing_report = None
+        self.back_btn.hide()
         self.viewer_title.setText(f"TRANSCRIPT · {rec['name'].upper()}")
         self.speakers_btn.setEnabled(bool(rec.get("segments")))
         self.marks = []
@@ -1787,7 +1854,152 @@ class MeetcapWindow(QMainWindow):
         self.mark_at = -1
         rec = self.current_recording()
         if rec:
+            self.redraw(rec)
+
+    # ------------------------------------------------------------- reports
+
+    def redraw(self, rec, report=None):
+        """Redraw what the viewer shows - the open report, or the transcript -
+        keeping the reader's place."""
+        if not rec:
+            return
+        if report is None:
+            report = self.showing_report
+        if report and Path(report).exists():
+            self.show_report(Path(report))
+        else:
             self.render_transcript(rec, keep_scroll=True)
+
+    def _link(self, url):
+        if url.scheme() == "t":
+            self.play_from(int(url.path() or 0) * 1000)
+        else:
+            QDesktopServices.openUrl(url)
+
+    @staticmethod
+    def report_tool():
+        return str(HERE / "meetcap-report")
+
+    def report_info(self, fresh=False):
+        """Report types and models, from the report tool (cached a minute)."""
+        import time
+        if self.rp_info and not fresh and time.time() - self.rp_info[0] < 60:
+            return self.rp_info
+        def ask(*a):
+            try:
+                r = subprocess.run([self.report_tool(), *a, "--json"],
+                                   capture_output=True, text=True, timeout=25)
+                return json.loads(r.stdout) if r.returncode == 0 else None
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                return None
+        types = ask("types") or []
+        m = ask("models") or {}
+        self.rp_info = (time.time(), types, m.get("models") or [], m.get("default"))
+        return self.rp_info
+
+    def reports_of(self, rec):
+        out = []
+        for f in sorted(MEETINGS.glob(f"{rec['stem']}-report-*.md")):
+            try:
+                first = f.read_text().split("\n", 1)[0]
+            except OSError:
+                continue
+            title = first[2:].split(":", 1)[0].strip() if first.startswith("# ") else f.stem
+            out.append((title, f))
+        return out
+
+    def build_reports_menu(self):
+        menu = self.reports_menu
+        menu.clear()
+        rec = self.current_recording()
+        if not rec or not rec.get("segments"):
+            menu.addAction("Transcribe it first").setEnabled(False)
+            return
+        _, types, models, default = self.report_info()
+        busy = self.rp_proc is not None
+        for t in types:
+            a = menu.addAction(f"Write: {t['title']}")
+            a.setEnabled(not busy and bool(models))
+            a.triggered.connect(lambda _=False, i=t["id"]: self.run_report(i))
+        if busy:
+            menu.addAction("A report is being written\u2026").setEnabled(False)
+        have = self.reports_of(rec)
+        if have:
+            menu.addSeparator()
+            for title, f in have:
+                a = menu.addAction(f"Open: {title}")
+                a.triggered.connect(lambda _=False, f=f: self.show_report(f))
+        menu.addSeparator()
+        sub = menu.addMenu("Model")
+        if not models:
+            sub.addAction("Ollama not reachable").setEnabled(False)
+        for name in models:
+            a = sub.addAction(name)
+            a.setCheckable(True)
+            a.setChecked(name == default)
+            a.triggered.connect(lambda _=False, n=name: self.set_report_model(n))
+
+    def set_report_model(self, name):
+        subprocess.run([self.report_tool(), "set-model", name],
+                       capture_output=True, text=True, timeout=10)
+        self.report_info(fresh=True)
+        self.status.setText(f"Reports will use {name}.")
+
+    def run_report(self, type_id):
+        rec = self.current_recording()
+        if not rec or not rec.get("segments") or self.rp_proc:
+            return
+        self.rp_out = MEETINGS / f"{rec['stem']}-report-{type_id}.md"
+        self.rp_stem = rec["stem"]
+        self.rp_proc = QProcess(self)
+        self.rp_proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.rp_proc.readyRead.connect(self._read_rp)
+        self.rp_proc.finished.connect(self._rp_finished)
+        self.rp_last = ""
+        self.status.setText("Writing the report\u2026")
+        self.rp_proc.start(self.report_tool(),
+                           ["run", str(rec["segments"]), "--type", type_id])
+
+    def _read_rp(self):
+        if not self.rp_proc:
+            return
+        for line in bytes(self.rp_proc.readAll()).decode(errors="replace").splitlines():
+            if line.strip():
+                self.rp_last = line.strip()
+                if not line.startswith("Wrote "):
+                    self.status.setText(self.rp_last)
+
+    def _rp_finished(self, code, _status):
+        out, stem = self.rp_out, self.rp_stem
+        self.rp_proc = None
+        if code != 0 or not out or not out.exists():
+            self.status.setText(f"The report failed: {self.rp_last}")
+            return
+        self.status.setText(f"Report ready: {out.name}")
+        cur = self.current_recording()
+        if cur and cur["stem"] == stem:
+            self.show_report(out)
+
+    def show_report(self, path):
+        rec = self.current_recording()
+        try:
+            text = path.read_text()
+        except OSError as e:
+            self.status.setText(f"Could not open the report: {e}")
+            return
+        self.marks = []                      # word clicks belong to the transcript
+        self.mark_at = -1
+        self.viewer.setExtraSelections([])
+        bar = self.viewer.verticalScrollBar()
+        was = bar.value() if self.showing_report == path else 0
+        self.viewer.setHtml(report_html(text))
+        bar.setValue(was)
+        first = text.split("\n", 1)[0]
+        kind = first[2:].split(":", 1)[0] if first.startswith("# ") else path.stem
+        self.viewer_title.setText(f"REPORT \u00b7 {kind.upper()}"
+                                  + (f" \u00b7 {rec['name'].upper()}" if rec else ""))
+        self.showing_report = path
+        self.back_btn.show()
 
     # ----------------------------------------------------------------- pdf
 

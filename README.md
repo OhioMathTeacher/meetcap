@@ -155,6 +155,39 @@ checked. This needs word timings (faster-whisper provides them).
     meetcap-transcribe run <file> --keep-echo      # turn the check off
     meetcap-transcribe dedupe <file>-transcript.json   # fix an older transcript, no Whisper
 
+### Copies on the transcribing box
+
+`--remote` leaves the audio and transcript copies on the other machine
+(`~/meetcap-remote`) unless you choose otherwise. The app asks once a transcript
+is back; on the command line:
+
+    meetcap-transcribe run <file> --remove-remote   # remove them once the transcript is back
+    meetcap-transcribe clean-remote <file>          # remove one recording's copies later
+
+Files are removed by name, never by pattern, and only once the transcript is here.
+
+## Reports
+
+Draft reports from a transcript - decisions, action items, a summary, a topic
+outline - written by a local model under [Ollama](https://ollama.com) on the
+transcribing machine, reached through ssh so no port is opened and the
+transcript stays on your machines.
+
+    meetcap-report types                      # the kinds of report
+    meetcap-report models                     # what Ollama has; * = default
+    meetcap-report set-model <model>          # change the default
+    meetcap-report run <file>-transcript.json --type decisions
+
+In the app, **Reports** on the transcript writes and opens them. Nothing about
+the model is fixed: the list comes from Ollama, and the default is the one you
+chose last. Each kind of report is a prompt file in
+`~/.config/meetcap/reports/` (copied from `reports/` on first use) that you can
+edit, or copy to make a new kind. Long meetings go to the model in 20-minute
+pieces and are then combined.
+
+A report is a draft. Every line carries a timestamp - click it in the app to
+hear that moment - because a model can misstate what was said.
+
 ## Hardware
 
 **Recording asks almost nothing.** Two ffmpeg processes writing 16 kHz mono;
