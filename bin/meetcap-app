@@ -104,6 +104,28 @@ def svg_pixmap(path, w, h, dpr=2.0):
     return pix
 
 
+def wordmark_pixmap(theme, h, dpr=2.0):
+    """The mark and 'meet[cap]', cut from the banner as it is drawn - the
+    banner stays the one source. The step pills are left out: the stage
+    timeline beside it says the same thing."""
+    svg = (BRAND / f"banner-{theme}.svg").read_text()
+    cut = svg.find('<g transform="translate(640, 93)">')
+    if cut > 0:
+        svg = svg[:cut] + "</svg>\n"
+    svg = svg.replace('viewBox="0 0 1040 220"', 'viewBox="50 40 560 140"', 1)
+    w = h * 560 / 140
+    pix = QPixmap(int(w * dpr), int(h * dpr))
+    pix.fill(QColor(0, 0, 0, 0))
+    r = QSvgRenderer(QByteArray(svg.encode()))
+    if r.isValid():
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r.render(painter, QRectF(0, 0, w * dpr, h * dpr))
+        painter.end()
+    pix.setDevicePixelRatio(dpr)
+    return pix
+
+
 def app_icon():
     icon = QIcon()
     for size in (16, 24, 32, 48, 64, 128, 256):
@@ -846,8 +868,7 @@ class MeetcapWindow(QMainWindow):
         head.setSpacing(6)
         self.logo = QPushButton()
         self.logo.setObjectName("logo")
-        self.logo.setIcon(QIcon(svg_pixmap(BRAND / "mark.svg", 36, 36)))
-        self.logo.setIconSize(QSize(36, 36))
+        self._brand_logo()
         self.logo.setToolTip("About meetcap")
         self.logo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.logo.clicked.connect(self.show_splash)
@@ -1520,6 +1541,11 @@ class MeetcapWindow(QMainWindow):
                     pass
         self.apply_filter(select=self.all_rows[0]["stem"] if self.all_rows else None)
         self.go(1)                    # land on the new recording, ready to transcribe
+
+    def _brand_logo(self):
+        h = 40
+        self.logo.setIcon(QIcon(wordmark_pixmap(THEME, h)))
+        self.logo.setIconSize(QSize(int(h * 560 / 140), h))
 
     def show_splash(self):
         """What meetcap is, in a few lines, with the build it is running."""
@@ -2459,6 +2485,7 @@ class MeetcapWindow(QMainWindow):
         app.setStyleSheet(css)
         self.setStyleSheet(css)
         self._label_theme_btn()
+        self._brand_logo()
         self.apply_icons()
         self.stage_bar.update()
         self._fill_table()
