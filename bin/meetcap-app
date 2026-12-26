@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
     QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QPlainTextEdit, QToolTip,
     QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QSlider,
     QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTextBrowser, QTextEdit,
+    QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
 
@@ -726,6 +727,19 @@ class LevelTap:
             self.proc = None
 
 
+class SortItem(QTreeWidgetItem):
+    """Sorts by a hidden key where one is set (a date, a length in seconds),
+    so '1:56:16' sorts after '40:50' and dates sort by time, not by text."""
+
+    def __lt__(self, other):
+        col = self.treeWidget().sortColumn() if self.treeWidget() else 0
+        a = self.data(col, Qt.ItemDataRole.UserRole)
+        b = other.data(col, Qt.ItemDataRole.UserRole)
+        if a is not None and b is not None:
+            return a < b
+        return self.text(col).lower() < other.text(col).lower()
+
+
 class StageBar(QWidget):
     """The three phases as a timeline: round nodes with an icon each, joined
     by a line, labels underneath. The current phase is filled; a node can also
@@ -890,7 +904,13 @@ class MeetcapWindow(QMainWindow):
         rv.addStretch(1)
         self.pages.addWidget(rec_page)
         self.pages.addWidget(self._library_panel())
-        self.pages.addWidget(self._viewer_panel())
+        docs = QSplitter(Qt.Orientation.Horizontal)
+        docs.addWidget(self._docs_panel())
+        docs.addWidget(self._viewer_panel())
+        docs.setStretchFactor(0, 0)
+        docs.setStretchFactor(1, 1)
+        docs.setSizes([420, 760])
+        self.pages.addWidget(docs)
         lay.addWidget(self.pages, 1)
         lay.addWidget(self.transport)
 
@@ -1167,6 +1187,40 @@ class MeetcapWindow(QMainWindow):
         row.addWidget(refresh)
         row.addStretch(1)
         v.addLayout(row)
+        return card
+
+    def _docs_panel(self):
+        """Every document made from your meetings, under the recording it came
+        from: the transcript and each report. Pick one to read it."""
+        card = Card()
+        card.setMinimumWidth(400)
+        v = QVBoxLayout(card)
+        v.setContentsMargins(16, 16, 12, 16)
+        v.setSpacing(10)
+        head = QHBoxLayout()
+        head.addWidget(self._label("DOCUMENTS", "h"))
+        head.addStretch(1)
+        v.addLayout(head)
+        self.doc_filter = QLineEdit()
+        self.doc_filter.setPlaceholderText("Filter by name or date\u2026")
+        self.doc_filter.setClearButtonEnabled(True)
+        self.doc_filter.textChanged.connect(self._filter_tree)
+        v.addWidget(self.doc_filter)
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(3)
+        self.tree.setHeaderLabels(["Name", "Date", "Length"])
+        self.tree.setSortingEnabled(True)
+        self.tree.sortByColumn(1, Qt.SortOrder.DescendingOrder)
+        self.tree.setRootIsDecorated(True)
+        self.tree.setUniformRowHeights(True)
+        hh = self.tree.header()
+        hh.setStretchLastSection(False)
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.itemSelectionChanged.connect(self._doc_picked)
+        v.addWidget(self.tree, 1)
+        self._picking = False
         return card
 
     def _viewer_panel(self):
@@ -1588,6 +1642,106 @@ class MeetcapWindow(QMainWindow):
         else:
             dlg.exec()
 
+    def _edit_targets(self, stem):
+        try:
+            log = json.loads(tx().edits_path(MEETINGS, stem).read_text())
+        except (OSError, ValueError):
+            return set()
+        return {e.get("target") for e in log.get("edits", [])}
+
+    def fill_tree(self):
+        """Rebuild the documents tree, keeping what was open and selected."""
+        if not hasattr(self, "tree"):
+            return
+        opened = {self.tree.topLevelItem(i).data(0, Qt.ItemDataRole.UserRole + 1)[1]
+                  for i in range(self.tree.topLevelItemCount())
+                  if self.tree.topLevelItem(i).isExpanded()}
+        sel = self.tree.currentItem()
+        keep = sel.data(0, Qt.ItemDataRole.UserRole + 1) if sel else None
+        self.tree.blockSignals(True)
+        self.tree.setSortingEnabled(False)
+        self.tree.clear()
+        for rec in self.all_rows:
+            secs = rec["seconds"] or 0
+            length = (f"{secs // 3600}:{secs % 3600 // 60:02d}:{secs % 60:02d}" if secs >= 3600
+                      else f"{secs // 60}:{secs % 60:02d}" if secs else "-")
+            top = SortItem([rec["name"], rec["when"].strftime("%b %d  %H:%M"), length])
+            top.setToolTip(1, rec["when"].strftime("%A %d %B %Y, %H:%M"))
+            top.setToolTip(0, rec["name"])
+            top.setData(0, Qt.ItemDataRole.UserRole + 1, ("rec", rec["stem"], None))
+            top.setData(1, Qt.ItemDataRole.UserRole, rec["when"].timestamp())
+            top.setData(2, Qt.ItemDataRole.UserRole, secs)
+            fixed = self._edit_targets(rec["stem"])
+            kids = []
+            if rec["transcript"]:
+                kids.append(("Transcript", "transcript", None, "0"))
+            for title, f in self.reports_of(rec):
+                kids.append((title, f"report-{self.report_id(f, rec)}", str(f), "1" + title.lower()))
+            for title, target, path, key in kids:
+                tag = "   \u270e corrected" if target in fixed else ""
+                kid = SortItem([title + tag, "", ""])
+                kid.setData(0, Qt.ItemDataRole.UserRole + 1, ("doc", rec["stem"], path))
+                kid.setData(0, Qt.ItemDataRole.UserRole, key)    # Transcript first
+                kid.setIcon(0, QIcon(icon_pixmap("file-text" if path is None else "sparkles",
+                                                 VIEW[THEME]["icon_row"], 14, 2.0)))
+                top.addChild(kid)
+            self.tree.addTopLevelItem(top)
+            for k in range(top.childCount()):      # a document's name may use the empty cells
+                top.child(k).setFirstColumnSpanned(True)
+            top.setExpanded(rec["stem"] in opened)
+        self.tree.setSortingEnabled(True)
+        self._filter_tree()
+        if keep:
+            self._select_tree(*keep[1:])
+        self.tree.blockSignals(False)
+
+    def _filter_tree(self, _text=None):
+        needle = self.doc_filter.text().strip().lower() if hasattr(self, "doc_filter") else ""
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            it.setHidden(bool(needle) and needle not in it.text(0).lower()
+                         and needle not in it.text(1).lower())
+
+    def _select_tree(self, stem, path=None):
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            if top.data(0, Qt.ItemDataRole.UserRole + 1)[1] != stem:
+                continue
+            target = top
+            for k in range(top.childCount()):
+                kid = top.child(k)
+                if path is not None and kid.data(0, Qt.ItemDataRole.UserRole + 1)[2] == path:
+                    target = kid
+                    top.setExpanded(True)
+            self.tree.blockSignals(True)
+            self.tree.setCurrentItem(target)
+            self.tree.blockSignals(False)
+            return
+
+    def _doc_picked(self):
+        it = self.tree.currentItem()
+        if not it:
+            return
+        kind, stem, path = it.data(0, Qt.ItemDataRole.UserRole + 1)
+        self._picking = True
+        try:
+            cur = self.current_recording()
+            if not cur or cur["stem"] != stem:
+                if not any(r["stem"] == stem for r in self.rows):
+                    self.filter.clear()            # the Library filter was hiding it
+                for i, r in enumerate(self.rows):
+                    if r["stem"] == stem:
+                        self.table.selectRow(i)    # loads its audio and transcript
+                        break
+            rec = self.current_recording()
+            if path:
+                self.show_report(Path(path))
+            elif rec and self.showing_report:
+                self.redraw(rec, report=False)
+        finally:
+            self._picking = False
+        self._select_tree(stem, path)
+
     def go(self, page):
         """Show one phase: 0 Record, 1 Library, 2 Reports."""
         if page == 2:
@@ -1977,6 +2131,7 @@ class MeetcapWindow(QMainWindow):
         # viewer would keep showing the previously selected recording.
         if refresh_viewer:
             self.show_selected_transcript()
+        self.fill_tree()
 
     def _fill_table(self):
         c = VIEW[THEME]
@@ -2059,6 +2214,7 @@ class MeetcapWindow(QMainWindow):
         self.rewrite_markdown(rec)
         if rec is self.current_recording():
             self.redraw(rec)
+        self.fill_tree()
         self.status.setText(f"Renamed to \u201c{name}\u201d. The files keep their dated names.")
 
     # -------------------------------------------------------- corrections
@@ -2201,6 +2357,7 @@ class MeetcapWindow(QMainWindow):
     def _after_correction(self, rec):
         self.rewrite_markdown(rec)
         self.redraw(rec)
+        self.fill_tree()
         self.status.setText("Corrected. The original is kept, and the change is recorded.")
 
     def speaker_labels(self, rec):
@@ -2302,6 +2459,8 @@ class MeetcapWindow(QMainWindow):
         self._update_tr_btn()
         self.show_original = False         # each recording opens with its corrections
         self.render_transcript(rec)
+        if not getattr(self, "_picking", True) and hasattr(self, "tree"):
+            self._select_tree(rec["stem"])
 
     def render_transcript(self, rec, keep_scroll=False):
         """Draw the transcript for `rec` without touching the player, so a
@@ -2656,8 +2815,10 @@ class MeetcapWindow(QMainWindow):
             self.remember_fingerprint(rec, f"report-{self.report_id(out, rec)}",
                                       fingerprint_text(out.read_text()))
         cur = self.current_recording()
+        self.fill_tree()
         if cur and cur["stem"] == stem:
             self.show_report(out)
+            self._select_tree(stem, str(out))
         if self.pages.currentIndex() != 2:
             self.stage_bar.set(report_ready=True)
 
@@ -2752,6 +2913,7 @@ class MeetcapWindow(QMainWindow):
         if self.add_correction(rec, {"target": f"report-{rid}", "before": cur, "after": new,
                                      "note": why.text().strip()}):
             self.show_report(path)
+            self.fill_tree()
             self.status.setText("Report corrected. The draft is kept, and the change is recorded.")
 
     # ----------------------------------------------------------------- pdf
