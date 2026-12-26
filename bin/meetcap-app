@@ -20,15 +20,16 @@ from datetime import datetime
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
-from PyQt6.QtCore import (Qt, QEvent, QFileSystemWatcher, QProcess, QRectF,
-                          QTimer, QUrl)
-from PyQt6.QtGui import (QColor, QDesktopServices, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
+from PyQt6.QtCore import (Qt, QByteArray, QEvent, QFileSystemWatcher, QPointF,
+                          QProcess, QRectF, QSize, QTimer, QUrl)
+from PyQt6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
                          QTextCharFormat, QTextCursor, QTextDocument,
                          QTextOption)
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtPrintSupport import QPrinter
+from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
-    QApplication, QButtonGroup, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QFrame, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QSlider,
     QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTextBrowser, QTextEdit,
@@ -51,11 +52,41 @@ THEME_FILE = NOTICE_DIR / "theme"
 VIEW = {
     "dark":  {"ink": "#c9ced8", "head": "#e8eaed", "muted": "#9aa0a8",
               "who": "#5b9dd9", "when": "#6b7178", "hl_bg": "#3d5a80",
-              "hl_fg": "#ffffff", "has": "#5b9dd9", "none": "#6b7178"},
+              "hl_fg": "#ffffff", "has": "#5b9dd9", "none": "#6b7178",
+              "node": "#171a20", "edge": "#2c3340", "label": "#8b93a1",
+              "label_on": "#e6e8ec", "icon": "#d7dbe2", "icon_row": "#b9c0cb"},
     "light": {"ink": "#2b3038", "head": "#15181c", "muted": "#6b7280",
               "who": "#1a5fa8", "when": "#7a808a", "hl_bg": "#f3d97a",
-              "hl_fg": "#15181c", "has": "#1a5fa8", "none": "#9aa0a8"},
+              "hl_fg": "#15181c", "has": "#1a5fa8", "none": "#9aa0a8",
+              "node": "#fbfaf6", "edge": "#d6d1c4", "label": "#6a717c",
+              "label_on": "#1f2328", "icon": "#2b3038", "icon_row": "#3d434c"},
 }
+
+
+ICONS = HERE.parent / "icons"        # Lucide (ISC; see icons/LICENSE)
+ACCENT = "#2f6fb8"
+REC_RED = "#d1453b"
+_icon_cache = {}
+
+
+def icon_pixmap(name, color, size=18, dpr=1.0):
+    """A Lucide icon drawn in `color`. The files say stroke="currentColor",
+    which Qt's SVG renderer does not resolve, so the colour is put in first."""
+    key = (name, color, size, dpr)
+    if key not in _icon_cache:
+        try:
+            svg = (ICONS / f"{name}.svg").read_text().replace("currentColor", color)
+        except OSError:
+            svg = ""
+        pix = QPixmap(int(size * dpr), int(size * dpr))
+        pix.fill(QColor(0, 0, 0, 0))
+        if svg:
+            painter = QPainter(pix)
+            QSvgRenderer(QByteArray(svg.encode())).render(painter)
+            painter.end()
+        pix.setDevicePixelRatio(dpr)
+        _icon_cache[key] = pix
+    return _icon_cache[key]
 
 
 def load_theme():
@@ -534,6 +565,109 @@ class LevelTap:
             self.proc = None
 
 
+class StageBar(QWidget):
+    """The three phases as a timeline: round nodes with an icon each, joined
+    by a line, labels underneath. The current phase is filled; a node can also
+    carry state - Record turns red while recording, Library shows how many
+    transcriptions are waiting, Reports shows a dot when a report is ready."""
+
+    NODES = [("mic", "Record"), ("archive", "Library"), ("file-text", "Reports")]
+    R = 19                                  # node radius
+    GAP = 150                               # distance between node centres
+
+    def __init__(self, on_pick):
+        super().__init__()
+        self.on_pick = on_pick
+        self.current = 1
+        self.recording = False
+        self.queued = 0
+        self.report_ready = False
+        self.setFixedHeight(76)
+        self.setMouseTracking(True)
+        self.hover = -1
+
+    def centre(self, i):
+        return QPointF(28 + self.R + i * self.GAP, 6 + self.R)
+
+    def node_at(self, pos):
+        for i in range(len(self.NODES)):
+            c = self.centre(i)
+            if abs(pos.x() - c.x()) <= 50 and pos.y() <= 72:
+                return i
+        return -1
+
+    def mousePressEvent(self, e):
+        i = self.node_at(e.position())
+        if i >= 0:
+            self.on_pick(i)
+
+    def mouseMoveEvent(self, e):
+        i = self.node_at(e.position())
+        if i != self.hover:
+            self.hover = i
+            self.setCursor(Qt.CursorShape.PointingHandCursor if i >= 0
+                           else Qt.CursorShape.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, _e):
+        self.hover = -1
+        self.update()
+
+    def set(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+        self.update()
+
+    def paintEvent(self, _e):
+        c = VIEW[THEME]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        dpr = self.devicePixelRatioF()
+        n = len(self.NODES)
+        # the line under the nodes: the stretch already travelled is the accent
+        for i in range(n - 1):
+            a, b = self.centre(i), self.centre(i + 1)
+            pen = QPen(QColor(ACCENT if i < self.current else c["edge"]), 2)
+            p.setPen(pen)
+            p.drawLine(QPointF(a.x() + self.R + 6, a.y()), QPointF(b.x() - self.R - 6, b.y()))
+        font = QFont(self.font())
+        font.setPointSizeF(font.pointSizeF() * 0.92)
+        for i, (ico, label) in enumerate(self.NODES):
+            ctr = self.centre(i)
+            on = i == self.current
+            red = i == 0 and self.recording
+            fill = QColor(REC_RED if red else ACCENT if on else c["node"])
+            edge = QColor(REC_RED if red else ACCENT if on or i == self.hover else c["edge"])
+            p.setPen(QPen(edge, 2))
+            p.setBrush(fill)
+            p.drawEllipse(ctr, self.R, self.R)
+            col = "#ffffff" if (on or red) else c["icon"]
+            pix = icon_pixmap(ico, col, 18, dpr)
+            p.drawPixmap(QPointF(ctr.x() - 9, ctr.y() - 9), pix)
+            # badges: queued transcriptions, a fresh report
+            if i == 1 and self.queued:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(REC_RED))
+                b = QPointF(ctr.x() + self.R - 3, ctr.y() - self.R + 3)
+                p.drawEllipse(b, 9, 9)
+                p.setPen(QColor("#ffffff"))
+                f2 = QFont(font); f2.setBold(True); f2.setPointSizeF(font.pointSizeF() * 0.8)
+                p.setFont(f2)
+                p.drawText(QRectF(b.x() - 9, b.y() - 9, 18, 18),
+                           Qt.AlignmentFlag.AlignCenter, str(self.queued))
+            if i == 2 and self.report_ready and not on:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("#e0a53f"))
+                p.drawEllipse(QPointF(ctr.x() + self.R - 4, ctr.y() - self.R + 4), 5, 5)
+            f = QFont(font)
+            f.setBold(on)
+            p.setFont(f)
+            p.setPen(QColor(c["label_on"] if on else c["label"]))
+            p.drawText(QRectF(ctr.x() - 60, ctr.y() + self.R + 4, 120, 22),
+                       Qt.AlignmentFlag.AlignHCenter, label)
+        p.end()
+
+
 class Card(QFrame):
     def __init__(self):
         super().__init__()
@@ -550,6 +684,7 @@ class MeetcapWindow(QMainWindow):
         self.tr_stem = None      # the recording being transcribed now
         self.tr_queue = []       # [(stem, model)] waiting their turn
         self.tr_cancelled = False
+        self._iconed = {}        # button -> (icon, kind), redrawn on theme change
         self.rp_proc = None      # a report being written
         self.rp_out = None
         self.rp_info = None      # (time, types, models, default), cached briefly
@@ -566,27 +701,12 @@ class MeetcapWindow(QMainWindow):
         # then read and report on it. Each page holds only what its phase
         # needs; the selection carries across, and anything running shows in
         # the strip at the bottom whichever page is open.
-        bar = QHBoxLayout()
-        bar.setSpacing(6)
-        self.stages = QButtonGroup(self)
-        self.stages.setExclusive(True)
-        for i, name in enumerate(["Record", "Library", "Reports"]):
-            if i:
-                line = QFrame()
-                line.setFrameShape(QFrame.Shape.HLine)
-                line.setFixedWidth(44)
-                line.setStyleSheet("color: #3a4356;")
-                bar.addWidget(line)
-            b = QPushButton(f"{i + 1}   {name}")
-            b.setObjectName("stage")
-            b.setCheckable(True)
-            b.setToolTip(f"Ctrl+{i + 1}")
-            self.stages.addButton(b, i)
-            bar.addWidget(b)
+        self.stage_bar = StageBar(self.go)
+        self.stage_bar.setToolTip("Record, Library, Reports (Ctrl+1, 2, 3)")
+        for i in range(3):
             QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self,
                       activated=lambda n=i: self.go(n))
-        bar.addStretch(1)
-        lay.addLayout(bar)
+        lay.addWidget(self.stage_bar)
 
         self.pages = QStackedWidget()
         rec_page = QWidget()
@@ -599,7 +719,6 @@ class MeetcapWindow(QMainWindow):
         self.pages.addWidget(self._viewer_panel())
         lay.addWidget(self.pages, 1)
         lay.addWidget(self.transport)
-        self.stages.idClicked.connect(self.go)
 
         foot = QHBoxLayout()
         self.rec_badge = QLabel("")
@@ -725,6 +844,7 @@ class MeetcapWindow(QMainWindow):
         row2.addWidget(self.level)
 
         self.rec_btn = QPushButton("Start recording")
+        self.set_icon(self.rec_btn, "mic", "white")
         self.rec_btn.setObjectName("record")
         self.rec_btn.clicked.connect(self.toggle_record)
         row2.addWidget(self.rec_btn)
@@ -807,23 +927,27 @@ class MeetcapWindow(QMainWindow):
         self.transport = QWidget()
         trow = QHBoxLayout(self.transport)
         trow.setContentsMargins(4, 0, 4, 0)
-        self.play_btn = QPushButton("\u25b6  Play")
+        self.play_btn = QPushButton("Play")
+        self.set_icon(self.play_btn, "play")
         self.play_btn.clicked.connect(self.toggle_play)
         trow.addWidget(self.play_btn)
 
-        back = QPushButton("\u00ab 10s")
+        back = QPushButton("10s")
+        self.set_icon(back, "rotate-ccw")
         back.setToolTip("Back 10 seconds")
-        back.setMaximumWidth(70)
+        back.setMaximumWidth(90)
         back.clicked.connect(lambda: self.seek_by(-10_000))
         trow.addWidget(back)
 
-        fwd = QPushButton("10s \u00bb")
+        fwd = QPushButton("10s")
+        self.set_icon(fwd, "rotate-cw")
         fwd.setToolTip("Forward 10 seconds")
-        fwd.setMaximumWidth(70)
+        fwd.setMaximumWidth(90)
         fwd.clicked.connect(lambda: self.seek_by(10_000))
         trow.addWidget(fwd)
 
-        stop = QPushButton("\u25a0")
+        stop = QPushButton()
+        self.set_icon(stop, "square")
         stop.setMaximumWidth(46)
         stop.setToolTip("Stop")
         stop.clicked.connect(self.stop_play)
@@ -853,15 +977,18 @@ class MeetcapWindow(QMainWindow):
         row.addWidget(self.model)
 
         self.tr_btn = QPushButton("Transcribe")
+        self.set_icon(self.tr_btn, "audio-lines")
         self.tr_btn.clicked.connect(self.transcribe_selected)
         row.addWidget(self.tr_btn)
 
         folder = QPushButton("Open folder")
+        self.set_icon(folder, "folder-open")
         folder.clicked.connect(
             lambda: subprocess.Popen(["xdg-open", str(MEETINGS)]))
         row.addWidget(folder)
 
         refresh = QPushButton("Refresh")
+        self.set_icon(refresh, "refresh-cw")
         refresh.clicked.connect(self.reload)
         row.addWidget(refresh)
         row.addStretch(1)
@@ -876,13 +1003,15 @@ class MeetcapWindow(QMainWindow):
         top = QHBoxLayout()
         self.viewer_title = self._label("TRANSCRIPT", "h")
         top.addWidget(self.viewer_title, 1)
-        self.speakers_btn = QPushButton("Speakers")
+        self.speakers_btn = QPushButton("Edit speakers")
+        self.set_icon(self.speakers_btn, "user-pen", "row")
         self.speakers_btn.setObjectName("row")
         self.speakers_btn.setToolTip("Name the speakers in this transcript")
         self.speakers_btn.setEnabled(False)
         self.speakers_btn.clicked.connect(self.edit_speakers)
         top.addWidget(self.speakers_btn)
         self.back_btn = QPushButton("Transcript")
+        self.set_icon(self.back_btn, "arrow-left", "row")
         self.back_btn.setObjectName("row")
         self.back_btn.setToolTip("Back to the transcript")
         self.back_btn.hide()
@@ -890,11 +1019,13 @@ class MeetcapWindow(QMainWindow):
         top.addWidget(self.back_btn)
         self.pdf_btn = QPushButton("Export PDF")
         self.pdf_btn.setObjectName("row")
+        self.set_icon(self.pdf_btn, "file-down", "row")
         self.pdf_btn.setToolTip("Save this transcript as a PDF")
         self.pdf_btn.setEnabled(False)
         self.pdf_btn.clicked.connect(self.export_pdf)
         top.addWidget(self.pdf_btn)
-        self.reports_btn = QPushButton("Reports \u25be")
+        self.reports_btn = QPushButton("Generate report \u25be")
+        self.set_icon(self.reports_btn, "sparkles", "row")
         self.reports_btn.setObjectName("row")
         self.reports_btn.setToolTip("Draft reports from this transcript, by a local model")
         self.reports_menu = QMenu(self)
@@ -1165,7 +1296,9 @@ class MeetcapWindow(QMainWindow):
         self.tick.start(1000)
         self.rec_badge.setText("\u25cf REC 00:00")
         self.rec_badge.show()
+        self.stage_bar.set(recording=True)
         self.rec_btn.setText("Stop recording")
+        self.set_icon(self.rec_btn, "square", "white")
         self.rec_btn.setObjectName("stop")
         self.rec_btn.setStyleSheet("")
         self.setStyleSheet(QApplication.instance().styleSheet())
@@ -1202,8 +1335,10 @@ class MeetcapWindow(QMainWindow):
     def _rec_finished(self):
         self.tick.stop()
         self.rec_badge.hide()
+        self.stage_bar.set(recording=False)
         self.rec_proc = None
         self.rec_btn.setText("Start recording")
+        self.set_icon(self.rec_btn, "mic", "white")
         self.rec_btn.setObjectName("record")
         self.setStyleSheet(QApplication.instance().styleSheet())
         self._set_inputs_enabled(True)
@@ -1227,7 +1362,7 @@ class MeetcapWindow(QMainWindow):
         if page == 2:
             self.fetch_report_info()
         self.pages.setCurrentIndex(page)
-        self.stages.button(page).setChecked(True)
+        self.stage_bar.set(current=page, **({"report_ready": False} if page == 2 else {}))
         self.transport.setVisible(page != 0)
 
     def _cell_clicked(self, row, col):
@@ -1371,7 +1506,8 @@ class MeetcapWindow(QMainWindow):
 
     def _on_play_state(self, state):
         playing = state == QMediaPlayer.PlaybackState.PlayingState
-        self.play_btn.setText("\u23f8  Pause" if playing else "\u25b6  Play")
+        self.play_btn.setText("Pause" if playing else "Play")
+        self.set_icon(self.play_btn, "pause" if playing else "play")
 
     # ---------------------------------------------------------- transcribe
 
@@ -1405,13 +1541,16 @@ class MeetcapWindow(QMainWindow):
     def _update_tr_btn(self):
         rec = self.current_recording()
         if not self.tr_proc:
-            self.tr_btn.setText("Transcribe")
+            text, ico = "Transcribe", "audio-lines"
         elif not rec or rec["stem"] == self.tr_stem:
-            self.tr_btn.setText("Cancel")
+            text, ico = "Cancel", "x"
         elif any(q[0] == rec["stem"] for q in self.tr_queue):
-            self.tr_btn.setText("Remove from queue")
+            text, ico = "Remove from queue", "list-x"
         else:
-            self.tr_btn.setText("Add to queue")
+            text, ico = "Add to queue", "list-plus"
+        self.tr_btn.setText(text)
+        self.set_icon(self.tr_btn, ico)
+        self.stage_bar.set(queued=(1 if self.tr_proc else 0) + len(self.tr_queue))
 
     def _start_transcription(self, rec, model):
         self.tr_stem = rec["stem"]
@@ -1733,10 +1872,12 @@ class MeetcapWindow(QMainWindow):
         h.setContentsMargins(0, 0, 4, 0)
         h.setSpacing(6)
 
-        play = QPushButton("\u25b6")
+        play = QPushButton()
+        self.set_icon(play, "play", "row", remember=False)   # rebuilt with the list
+        play.setIconSize(QSize(13, 13))
         play.setObjectName("row")
         play.setToolTip("Play this recording")
-        play.setFixedWidth(34)
+        play.setFixedWidth(40)
         play.clicked.connect(lambda _=False, n=i: self.play_row(n))
         h.addWidget(play)
 
@@ -1901,8 +2042,28 @@ class MeetcapWindow(QMainWindow):
 
     # --------------------------------------------------------------- theme
 
+    def set_icon(self, btn, name, kind="btn", remember=True):
+        """Give a button a Lucide icon in the theme's colour for its kind.
+        Drawn at twice the size or more, so it stays sharp on a scaled screen."""
+        if remember:
+            self._iconed[btn] = (name, kind)
+        col = {"btn": VIEW[THEME]["icon"], "row": VIEW[THEME]["icon_row"],
+               "white": "#ffffff"}[kind]
+        size = 16 if kind == "row" else 18
+        dpr = max(2.0, QApplication.instance().devicePixelRatio())
+        btn.setIcon(QIcon(icon_pixmap(name, col, size, dpr)))
+        btn.setIconSize(QSize(size, size))
+
+    def apply_icons(self):
+        for btn, (name, kind) in list(self._iconed.items()):
+            try:
+                self.set_icon(btn, name, kind)
+            except RuntimeError:          # a row button that has been replaced
+                self._iconed.pop(btn, None)
+
     def _label_theme_btn(self):
-        self.theme_btn.setText("\u263e" if THEME == "light" else "\u2600")
+        self.theme_btn.setText("")
+        self.set_icon(self.theme_btn, "moon" if THEME == "light" else "sun", "row")
         self.theme_btn.setToolTip("Dark theme" if THEME == "light" else "Light theme")
 
     def toggle_theme(self):
@@ -1914,6 +2075,8 @@ class MeetcapWindow(QMainWindow):
         app.setStyleSheet(css)
         self.setStyleSheet(css)
         self._label_theme_btn()
+        self.apply_icons()
+        self.stage_bar.update()
         self._fill_table()
         self.mark_at = -1
         rec = self.current_recording()
@@ -2064,6 +2227,8 @@ class MeetcapWindow(QMainWindow):
         cur = self.current_recording()
         if cur and cur["stem"] == stem:
             self.show_report(out)
+        if self.pages.currentIndex() != 2:
+            self.stage_bar.set(report_ready=True)
 
     def show_report(self, path):
         rec = self.current_recording()

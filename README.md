@@ -250,3 +250,7 @@ with a dead microphone looks exactly like a working one until you play it back.
 ## Note
 
 Tell people you are recording. In some places it is also the law.
+
+## Credits
+
+Icons from [Lucide](https://lucide.dev), under the ISC License (some derived from Feather, MIT); the full notice is in `icons/LICENSE`.
