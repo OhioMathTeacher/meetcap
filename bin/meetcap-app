@@ -40,6 +40,7 @@ from PyQt6.QtWidgets import (
 
 HERE = Path(__file__).resolve().parent
 MEETINGS = Path(os.environ.get("MEETCAP_OUT", Path.home() / "Recordings" / "meetings"))
+COMBINED = MEETINGS / "combined"     # reports across several meetings, one file each
 NOTICE_DIR = Path.home() / ".config" / "meetcap"
 NOTICE = ("I'm recording this meeting to make a transcript for our notes. "
           "If you'd rather not be recorded, say so and I'll stop.")
@@ -245,7 +246,7 @@ def transcript_html(md):
     return "\n".join(out)
 
 
-TIMESTAMP = r"\[((?:\d+:)?\d{1,2}:\d{2})\]"
+TIMESTAMP = r"\[((?:[A-Z] )?(?:\d+:)?\d{1,2}:\d{2})\]"   # [B 12:40] in a combined report
 
 
 def report_html(md, prov=None, printing=False):
@@ -268,9 +269,12 @@ def report_html(md, prov=None, printing=False):
         text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
         if printing:                    # on paper a timestamp is a reference
             return re.sub(TIMESTAMP, r"(\1)", text)
-        return re.sub(TIMESTAMP, lambda m: (
-            f"<a href='t:{secs(m.group(1))}' style='color:{c['who']};"
-            f"text-decoration:none;'>[{m.group(1)}]</a>"), text)
+        def link(m):
+            letter, _, ts = m.group(1).rpartition(" ")
+            where = f"{letter}:" if letter else ""
+            return (f"<a href='t:{where}{secs(ts)}' style='color:{c['who']};"
+                    f"text-decoration:none;'>[{m.group(1)}]</a>")
+        return re.sub(TIMESTAMP, link, text)
 
     def fixed(i, body):
         """A corrected line: dotted underline, a tag, and its record on hover."""
@@ -421,8 +425,8 @@ def tx():
     return _tx
 
 
-def save_edits(stem, log):
-    path = tx().edits_path(MEETINGS, stem)
+def save_edits(stem, log, folder=MEETINGS):
+    path = tx().edits_path(folder, stem)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(log, indent=2, ensure_ascii=False) + "\n")
     tmp.replace(path)
@@ -994,6 +998,8 @@ class MeetcapWindow(QMainWindow):
         self.rp_out = None
         self.rp_info = None      # (time, types, models, default), cached briefly
         self.showing_report = None
+        self.cur_branch = None       # a combination's id while one is open
+        self.player_stem = None      # whose audio the player holds
         self.show_original = False   # corrections hidden, Whisper's own words shown
         self.spans = []              # (char_start, char_end, segment index) on screen
         self.cur_applied, self.cur_aside, self.cur_changed = [], [], False
@@ -1410,6 +1416,13 @@ class MeetcapWindow(QMainWindow):
         head = QHBoxLayout()
         head.addWidget(self._label("DOCUMENTS", "h"))
         head.addStretch(1)
+        self.combine_btn = QPushButton("Combine")
+        self.combine_btn.setObjectName("row")
+        self.set_icon(self.combine_btn, "list-plus", "row")
+        self.combine_btn.setToolTip("One report from the transcripts you picked")
+        self.combine_btn.clicked.connect(self.create_combination)
+        self.combine_btn.hide()
+        head.addWidget(self.combine_btn)
         v.addLayout(head)
         self.doc_filter = QLineEdit()
         self.doc_filter.setPlaceholderText("Filter by name or date\u2026")
@@ -1423,12 +1436,15 @@ class MeetcapWindow(QMainWindow):
         self.tree.sortByColumn(1, Qt.SortOrder.DescendingOrder)
         self.tree.setRootIsDecorated(True)
         self.tree.setUniformRowHeights(True)
+        self.tree.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
+        self.tree.setToolTip("Ctrl-click two or more transcripts to combine them")
         hh = self.tree.header()
         hh.setStretchLastSection(False)
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.tree.itemSelectionChanged.connect(self._doc_picked)
+        self.tree.itemSelectionChanged.connect(self._update_combine)
         v.addWidget(self.tree, 1)
         self._picking = False
         return card
@@ -1468,7 +1484,7 @@ class MeetcapWindow(QMainWindow):
         self.back_btn.setObjectName("row")
         self.back_btn.setToolTip("Back to the transcript")
         self.back_btn.hide()
-        self.back_btn.clicked.connect(lambda: self.redraw(self.current_recording(), report=False))
+        self.back_btn.clicked.connect(self._back)
         top.addWidget(self.back_btn)
         self.pdf_btn = QPushButton("Export PDF")
         self.pdf_btn.setObjectName("row")
@@ -1852,9 +1868,9 @@ class MeetcapWindow(QMainWindow):
         else:
             dlg.exec()
 
-    def _edit_targets(self, stem):
+    def _edit_targets(self, stem, folder=MEETINGS):
         try:
-            log = json.loads(tx().edits_path(MEETINGS, stem).read_text())
+            log = json.loads(tx().edits_path(folder, stem).read_text())
         except (OSError, ValueError):
             return set()
         return {e.get("target") for e in log.get("edits", [])}
@@ -1866,6 +1882,10 @@ class MeetcapWindow(QMainWindow):
         opened = {self.tree.topLevelItem(i).data(0, Qt.ItemDataRole.UserRole + 1)[1]
                   for i in range(self.tree.topLevelItemCount())
                   if self.tree.topLevelItem(i).isExpanded()}
+        opened |= {self.tree.topLevelItem(i).child(k).data(0, Qt.ItemDataRole.UserRole + 1)[1]
+                   for i in range(self.tree.topLevelItemCount())
+                   for k in range(self.tree.topLevelItem(i).childCount())
+                   if self.tree.topLevelItem(i).child(k).isExpanded()}
         sel = self.tree.currentItem()
         keep = sel.data(0, Qt.ItemDataRole.UserRole + 1) if sel else None
         self.tree.blockSignals(True)
@@ -1899,18 +1919,98 @@ class MeetcapWindow(QMainWindow):
             for k in range(top.childCount()):      # a document's name may use the empty cells
                 top.child(k).setFirstColumnSpanned(True)
             top.setExpanded(rec["stem"] in opened)
+        self._fill_combined(opened)
         self.tree.setSortingEnabled(True)
         self._filter_tree()
-        if keep:
+        if keep and keep[0] in ("branch", "bdoc"):
+            self._select_branch(*keep[1:])
+        elif keep:
             self._select_tree(*keep[1:])
         self.tree.blockSignals(False)
+        self._update_combine()
+
+    def _fill_combined(self, opened):
+        """The Combined branch: each combination, with its reports under it."""
+        branches = self.branches()
+        if not branches:
+            return
+        group = SortItem(["Combined", "", ""])
+        group.setData(0, Qt.ItemDataRole.UserRole + 1, ("group", "combined", None))
+        group.setData(1, Qt.ItemDataRole.UserRole, float("inf"))     # by date: with the newest
+        group.setData(2, Qt.ItemDataRole.UserRole, -1)
+        group.setIcon(0, QIcon(icon_pixmap("folder-open", VIEW[THEME]["icon_row"], 14, 2.0)))
+        self.tree.addTopLevelItem(group)
+        lengths = {r["stem"]: r["seconds"] or 0 for r in self.all_rows}
+        for b in branches:
+            secs = sum(lengths.get(m, 0) for m in b["members"])
+            length = (f"{secs // 3600}:{secs % 3600 // 60:02d}:{secs % 60:02d}" if secs >= 3600
+                      else f"{secs // 60}:{secs % 60:02d}" if secs else "-")
+            it = SortItem([b["name"], b["when"].strftime("%b %d  %H:%M"), length])
+            it.setToolTip(0, f"{b['name']} ({len(b['members'])} meetings)")
+            it.setData(0, Qt.ItemDataRole.UserRole + 1, ("branch", b["stem"], None))
+            it.setData(1, Qt.ItemDataRole.UserRole, b["when"].timestamp())
+            it.setData(2, Qt.ItemDataRole.UserRole, secs)
+            group.addChild(it)
+            fixed = self._edit_targets(b["stem"], COMBINED)
+            for title, f in self.reports_of(b):
+                tag = "   \u270e corrected" if f"report-{self.report_id(f, b)}" in fixed else ""
+                kid = SortItem([title + tag, "", ""])
+                kid.setData(0, Qt.ItemDataRole.UserRole + 1, ("bdoc", b["stem"], str(f)))
+                kid.setData(0, Qt.ItemDataRole.UserRole, "1" + title.lower())
+                kid.setIcon(0, QIcon(icon_pixmap("sparkles", VIEW[THEME]["icon_row"], 14, 2.0)))
+                it.addChild(kid)
+                kid.setFirstColumnSpanned(True)
+            it.setExpanded(b["stem"] in opened)
+        group.setExpanded("combined" in opened or not self.tree.topLevelItemCount() > 1)
+
+    def _select_branch(self, bid, path=None):
+        for i in range(self.tree.topLevelItemCount()):
+            group = self.tree.topLevelItem(i)
+            if group.data(0, Qt.ItemDataRole.UserRole + 1)[0] != "group":
+                continue
+            for k in range(group.childCount()):
+                it = group.child(k)
+                if it.data(0, Qt.ItemDataRole.UserRole + 1)[1] != bid:
+                    continue
+                target = it
+                for j in range(it.childCount()):
+                    if path is not None and it.child(j).data(0, Qt.ItemDataRole.UserRole + 1)[2] == path:
+                        target = it.child(j)
+                        it.setExpanded(True)
+                group.setExpanded(True)
+                self.tree.blockSignals(True)
+                self.tree.setCurrentItem(target)
+                self.tree.blockSignals(False)
+                return
+
+    def _picked_recordings(self):
+        """Recordings with a transcript among the picked rows, oldest first."""
+        stems = []
+        for it in self.tree.selectedItems():
+            kind, stem, _ = it.data(0, Qt.ItemDataRole.UserRole + 1)
+            if kind in ("rec", "doc") and stem not in stems:
+                stems.append(stem)
+        recs = [r for r in self.all_rows if r["stem"] in stems and r.get("segments")]
+        return sorted(recs, key=lambda r: r["when"])
+
+    def _update_combine(self):
+        n = len(self._picked_recordings())
+        self.combine_btn.setVisible(n >= 2)
+        self.combine_btn.setText(f"Combine {n}")
 
     def _filter_tree(self, _text=None):
         needle = self.doc_filter.text().strip().lower() if hasattr(self, "doc_filter") else ""
+        miss = lambda it: (bool(needle) and needle not in it.text(0).lower()
+                           and needle not in it.text(1).lower())
         for i in range(self.tree.topLevelItemCount()):
             it = self.tree.topLevelItem(i)
-            it.setHidden(bool(needle) and needle not in it.text(0).lower()
-                         and needle not in it.text(1).lower())
+            if it.data(0, Qt.ItemDataRole.UserRole + 1)[0] == "group":
+                kids = [it.child(k) for k in range(it.childCount())]
+                for kid in kids:
+                    kid.setHidden(miss(kid))
+                it.setHidden(all(kid.isHidden() for kid in kids))
+                continue
+            it.setHidden(miss(it))
 
     def _select_tree(self, stem, path=None):
         for i in range(self.tree.topLevelItemCount()):
@@ -1933,6 +2033,18 @@ class MeetcapWindow(QMainWindow):
         if not it:
             return
         kind, stem, path = it.data(0, Qt.ItemDataRole.UserRole + 1)
+        several = len(self.tree.selectedItems()) > 1
+        if kind == "group":
+            return
+        if kind in ("branch", "bdoc"):
+            self.cur_branch = stem
+            self.show_original = False
+            if path:
+                self.show_report(Path(path))
+            else:
+                self.show_branch(stem)
+            return
+        was_branch, self.cur_branch = self.cur_branch, None
         self._picking = True
         try:
             cur = self.current_recording()
@@ -1946,11 +2058,12 @@ class MeetcapWindow(QMainWindow):
             rec = self.current_recording()
             if path:
                 self.show_report(Path(path))
-            elif rec and self.showing_report:
+            elif rec and (self.showing_report or was_branch):
                 self.redraw(rec, report=False)
         finally:
             self._picking = False
-        self._select_tree(stem, path)
+        if not several:                # setting the current row would drop the others
+            self._select_tree(stem, path)
 
     def go(self, page):
         """Show one phase: 0 Record, 1 Library, 2 Reports."""
@@ -2062,10 +2175,12 @@ class MeetcapWindow(QMainWindow):
             self.player.pause()
             return
         if self.player.source().isEmpty():
-            path = self.track_path(self.current_recording())
+            rec = self.current_recording()
+            path = self.track_path(rec)
             if not path:
                 return
             self.player.setSource(QUrl.fromLocalFile(str(path)))
+            self.player_stem = rec["stem"]
         self.player.play()
 
     def stop_play(self):
@@ -2081,10 +2196,12 @@ class MeetcapWindow(QMainWindow):
         """Switching side keeps your place, so you can compare the two."""
         was = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         pos = self.player.position()
-        path = self.track_path(self.current_recording())
+        rec = self.current_recording()
+        path = self.track_path(rec)
         if not path:
             return
         self.player.setSource(QUrl.fromLocalFile(str(path)))
+        self.player_stem = rec["stem"]
         self.player.setPosition(pos)
         if was:
             self.player.play()
@@ -2378,8 +2495,9 @@ class MeetcapWindow(QMainWindow):
     @staticmethod
     def write_meta(rec, **changes):
         """Merge changes into the recording's .json, which meetcap and the
-        transcriber also read; unknown keys are theirs to keep."""
-        path = MEETINGS / f"{rec['stem']}.json"
+        transcriber also read; unknown keys are theirs to keep. A
+        combination's file is written the same way."""
+        path = rec.get("folder", MEETINGS) / f"{rec['stem']}.json"
         try:
             meta = json.loads(path.read_text()) if path.exists() else {}
         except (OSError, ValueError):
@@ -2482,12 +2600,13 @@ class MeetcapWindow(QMainWindow):
         who = self.editor_name()
         if not who:
             return False
-        log = tx().load_edits(MEETINGS, rec["stem"])
+        folder = rec.get("folder", MEETINGS)
+        log = tx().load_edits(folder, rec["stem"])
         entry = dict(entry, id=1 + max([e.get("id", 0) for e in log["edits"]] or [0]),
                      by=who, at=datetime.now().isoformat(timespec="minutes"))
         log["edits"].append(entry)
         try:
-            save_edits(rec["stem"], log)
+            save_edits(rec["stem"], log, folder)
         except OSError as e:
             self.status.setText(f"Could not save the correction: {e}")
             return False
@@ -2505,7 +2624,7 @@ class MeetcapWindow(QMainWindow):
         menu = self.viewer.createStandardContextMenu(pt)
         rec = self.current_recording()
         first = menu.actions()[0] if menu.actions() else None
-        if rec and not self.showing_report and not self.show_original:
+        if rec and not self.showing_report and not self.show_original and not self.cur_branch:
             i = self._seg_at(pt)
             if i is not None:
                 fix = QAction(QIcon(icon_pixmap("pencil", VIEW[THEME]["icon"], 16, 2.0)),
@@ -2583,6 +2702,8 @@ class MeetcapWindow(QMainWindow):
         return seen
 
     def edit_speakers(self):
+        if self.cur_branch:
+            return self.branch_speakers_dialog(self.cur_branch)
         rec = self.current_recording()
         labels = self.speaker_labels(rec) if rec else []
         if not labels:
@@ -2666,6 +2787,8 @@ class MeetcapWindow(QMainWindow):
         if path:
             self.player.stop()
             self.player.setSource(QUrl.fromLocalFile(str(path)))
+            self.player_stem = rec["stem"]
+        self.cur_branch = None
         self._update_tr_btn()
         self.show_original = False         # each recording opens with its corrections
         self.render_transcript(rec)
@@ -2826,12 +2949,19 @@ class MeetcapWindow(QMainWindow):
                 self.play_from(hit[0])
         return super().eventFilter(obj, event)
 
-    def play_from(self, ms):
-        if self.player.source().isEmpty():
-            path = self.track_path(self.current_recording())
+    def play_from(self, ms, rec=None):
+        """Play `rec` (default: the selected recording) from ms. A combined
+        report plays whichever meeting its timestamp names."""
+        rec = rec or self.current_recording()
+        if not rec:
+            return
+        if self.player.source().isEmpty() or self.player_stem != rec["stem"]:
+            path = self.track_path(rec)
             if not path:
                 return
+            self.player.stop()
             self.player.setSource(QUrl.fromLocalFile(str(path)))
+            self.player_stem = rec["stem"]
         self.player.setPosition(max(0, ms - 250))   # a breath before the word
         self.player.play()
 
@@ -2876,7 +3006,7 @@ class MeetcapWindow(QMainWindow):
         self._fill_table()
         self.mark_at = -1
         rec = self.current_recording()
-        if rec:
+        if rec or self.cur_branch:
             self.redraw(rec)
 
     # ------------------------------------------------------------- reports
@@ -2884,18 +3014,40 @@ class MeetcapWindow(QMainWindow):
     def redraw(self, rec, report=None):
         """Redraw what the viewer shows - the open report, or the transcript -
         keeping the reader's place."""
-        if not rec:
-            return
         if report is None:
             report = self.showing_report
+        if self.cur_branch:
+            if report and Path(report).exists():
+                self.show_report(Path(report))
+            else:
+                self.show_branch(self.cur_branch)
+            return
+        if not rec:
+            return
         if report and Path(report).exists():
             self.show_report(Path(report))
         else:
             self.render_transcript(rec, keep_scroll=True)
 
+    def _back(self):
+        if self.cur_branch:
+            self.show_branch(self.cur_branch)
+        else:
+            self.redraw(self.current_recording(), report=False)
+
     def _link(self, url):
         if url.scheme() == "t":
-            self.play_from(int(url.path() or 0) * 1000)
+            letter, _, secs = (url.path() or "0").rpartition(":")
+            rec = None
+            if letter and self.cur_branch:
+                b = self.load_branch(self.cur_branch)
+                i = ord(letter) - ord("A")
+                stem = b["members"][i] if b and 0 <= i < len(b["members"]) else None
+                rec = next((r for r in self.all_rows if r["stem"] == stem), None)
+                if not rec:
+                    self.status.setText(f"Meeting {letter} is not on this machine.")
+                    return
+            self.play_from(int(secs or 0) * 1000, rec)
         else:
             QDesktopServices.openUrl(url)
 
@@ -2939,7 +3091,7 @@ class MeetcapWindow(QMainWindow):
 
     def reports_of(self, rec):
         out = []
-        for f in sorted(MEETINGS.glob(f"{rec['stem']}-report-*.md")):
+        for f in sorted(rec.get("folder", MEETINGS).glob(f"{rec['stem']}-report-*.md")):
             try:
                 first = f.read_text().split("\n", 1)[0]
             except OSError:
@@ -2951,8 +3103,8 @@ class MeetcapWindow(QMainWindow):
     def build_reports_menu(self):
         menu = self.reports_menu
         menu.clear()
-        rec = self.current_recording()
-        if not rec or not rec.get("segments"):
+        rec = self.report_rec()
+        if not rec or not (rec.get("segments") or rec.get("branch")):
             menu.addAction("Transcribe it first").setEnabled(False)
             return
         _, types, models, default = self.report_info()
@@ -2990,19 +3142,22 @@ class MeetcapWindow(QMainWindow):
         self.status.setText(f"Reports will use {name}.")
 
     def run_report(self, type_id):
-        rec = self.current_recording()
-        if not rec or not rec.get("segments") or self.rp_proc:
+        rec = self.report_rec()
+        if not rec or self.rp_proc:
             return
-        self.rp_out = MEETINGS / f"{rec['stem']}-report-{type_id}.md"
+        src = rec["path"] if rec.get("branch") else rec.get("segments")
+        if not src:
+            return
+        self.rp_out = rec.get("folder", MEETINGS) / f"{rec['stem']}-report-{type_id}.md"
         self.rp_stem = rec["stem"]
+        self.rp_branch = bool(rec.get("branch"))
         self.rp_proc = QProcess(self)
         self.rp_proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.rp_proc.readyRead.connect(self._read_rp)
         self.rp_proc.finished.connect(self._rp_finished)
         self.rp_last = ""
         self.status.setText("Writing the report\u2026")
-        self.rp_proc.start(self.report_tool(),
-                           ["run", str(rec["segments"]), "--type", type_id])
+        self.rp_proc.start(self.report_tool(), ["run", str(src), "--type", type_id])
 
     def _read_rp(self):
         if not self.rp_proc:
@@ -3020,20 +3175,25 @@ class MeetcapWindow(QMainWindow):
             self.status.setText(f"The report failed: {self.rp_last}")
             return
         self.status.setText(f"Report ready: {out.name}")
-        rec = next((r for r in self.all_rows if r["stem"] == stem), None)
+        branch = getattr(self, "rp_branch", False)
+        rec = (self.load_branch(stem) if branch
+               else next((r for r in self.all_rows if r["stem"] == stem), None))
         if rec:
             self.remember_fingerprint(rec, f"report-{self.report_id(out, rec)}",
                                       fingerprint_text(out.read_text()))
         cur = self.current_recording()
         self.fill_tree()
-        if cur and cur["stem"] == stem:
+        if branch and self.cur_branch == stem:
+            self.show_report(out)
+            self._select_branch(stem, str(out))
+        elif not branch and not self.cur_branch and cur and cur["stem"] == stem:
             self.show_report(out)
             self._select_tree(stem, str(out))
         if self.pages.currentIndex() != 2:
             self.stage_bar.set(report_ready=True)
 
     def show_report(self, path):
-        rec = self.current_recording()
+        rec = self.report_rec()
         try:
             text = path.read_text()
         except OSError as e:
@@ -3054,7 +3214,7 @@ class MeetcapWindow(QMainWindow):
                 self.remember_fingerprint(rec, f"report-{rid}", fp)
             elif known != fp:
                 self.cur_changed = True
-        log = tx().load_edits(MEETINGS, rec["stem"]) if rec else {"edits": []}
+        log = tx().load_edits(rec.get("folder", MEETINGS), rec["stem"]) if rec else {"edits": []}
         cur, prov, applied, aside = report_revisions(text, log, rid)
         self.cur_aside = aside
         self.cur_applied = [] if self.show_original else applied
@@ -3075,7 +3235,11 @@ class MeetcapWindow(QMainWindow):
         self.viewer_title.setText(f"REPORT \u00b7 {kind.upper()}"
                                   + (f" \u00b7 {rec['name'].upper()}" if rec else ""))
         self.showing_report = path
+        self.back_btn.setText("Combined" if self.cur_branch else "Transcript")
+        self.back_btn.setToolTip("Back to the combination" if self.cur_branch
+                                 else "Back to the transcript")
         self.back_btn.show()
+        self.pdf_btn.setEnabled(True)
         self.edit_btn.setVisible(not self.show_original)
         self.orig_btn.setVisible(bool(applied))
         self.orig_btn.blockSignals(True)
@@ -3088,12 +3252,13 @@ class MeetcapWindow(QMainWindow):
         return path.name.removeprefix(f"{stem}-report-").removesuffix(".md")
 
     def edit_report(self):
-        rec, path = self.current_recording(), self.showing_report
+        rec, path = self.report_rec(), self.showing_report
         if not rec or not path:
             return
         rid = self.report_id(path, rec)
         draft = path.read_text()
-        cur, _, _, _ = report_revisions(draft, tx().load_edits(MEETINGS, rec["stem"]), rid)
+        cur, _, _, _ = report_revisions(
+            draft, tx().load_edits(rec.get("folder", MEETINGS), rec["stem"]), rid)
         dlg = QDialog(self)
         dlg.setWindowTitle("Edit report")
         form = QVBoxLayout(dlg)
@@ -3126,6 +3291,275 @@ class MeetcapWindow(QMainWindow):
             self.fill_tree()
             self.status.setText("Report corrected. The draft is kept, and the change is recorded.")
 
+    # -------------------------------------------------------- combinations
+    #
+    # A combination is one file in COMBINED: its name, its recordings in order
+    # (meeting A, B, ...), and who is who across them. Its reports, and the
+    # corrections to them, sit beside it. The recordings' own files are never
+    # changed by it.
+
+    def branches(self):
+        out = []
+        for f in sorted(COMBINED.glob("combined-*.json")) if COMBINED.is_dir() else []:
+            b = self.load_branch(f.stem)
+            if b:
+                out.append(b)
+        return sorted(out, key=lambda b: b["when"], reverse=True)
+
+    @staticmethod
+    def load_branch(bid):
+        path = COMBINED / f"{bid}.json"
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("members"), list):
+            return None                    # an edits log, or not ours
+        try:
+            when = datetime.fromisoformat(data.get("created") or "")
+        except ValueError:
+            when = datetime.fromtimestamp(path.stat().st_mtime)
+        return {"stem": bid, "meta": data, "name": data.get("name") or bid,
+                "folder": COMBINED, "branch": True, "path": path,
+                "members": data["members"], "when": when}
+
+    def report_rec(self):
+        """What reports are about right now: the open combination, or the
+        selected recording."""
+        if self.cur_branch:
+            return self.load_branch(self.cur_branch)
+        return self.current_recording()
+
+    def _members(self, b):
+        """(letter, stem, recording or None) for each meeting in a combination."""
+        rows = {r["stem"]: r for r in self.all_rows}
+        return [(chr(ord("A") + i), stem, rows.get(stem)) for i, stem in enumerate(b["members"])]
+
+    def create_combination(self):
+        recs = self._picked_recordings()
+        if len(recs) < 2:
+            return
+        if len(recs) > 26:
+            self.status.setText("A combination holds at most 26 recordings.")
+            return
+        name, ok = QInputDialog.getText(self, "Combine", "Name:",
+                                        text=" + ".join(r["name"] for r in recs))
+        name = name.strip()
+        if not ok or not name:
+            return
+        bid = "combined-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+        b = {"stem": bid, "folder": COMBINED, "meta": {}}
+        try:
+            COMBINED.mkdir(parents=True, exist_ok=True)
+            self.write_meta(b, name=name, created=datetime.now().isoformat(timespec="seconds"),
+                            members=[r["stem"] for r in recs], speakers={}, branch_speakers=[])
+        except OSError as e:
+            self.status.setText(f"Could not save the combination: {e}")
+            return
+        self.cur_branch = bid
+        self.fill_tree()
+        self._select_branch(bid)
+        self.show_branch(bid)
+        self.branch_speakers_dialog(bid)
+
+    def branch_speakers_dialog(self, bid):
+        """Who is who across the meetings. Type the people once; tick the
+        transcript speakers that are one person and assign them a name. A
+        speaker left unassigned keeps their name, tagged with the meeting."""
+        b = self.load_branch(bid)
+        if not b:
+            return
+        mapping = b["meta"].get("speakers") or {}
+        rows = []         # [letter, stem, label, name, sample, start, rec]
+        for letter, stem, rec in self._members(b):
+            if not rec or not rec.get("segments"):
+                continue
+            try:
+                segs = json.loads(rec["segments"].read_text()).get("segments") or []
+            except (OSError, ValueError):
+                continue
+            names = rec["meta"].get("speakers") or {}
+            for lab in self.speaker_labels(rec):
+                said = [sg for sg in segs if sg.get("speaker") == lab and not sg.get("echo")
+                        and (sg.get("text") or "").strip()]
+                line = next((sg for sg in said if len(sg["text"].split()) >= 5), said[0] if said else None)
+                sample = (line["text"].strip() if line else "")
+                rows.append([letter, stem, lab, names.get(lab) or lab,
+                             sample[:70] + ("\u2026" if len(sample) > 70 else ""),
+                             float(line["start"]) if line else 0.0, rec])
+        if not rows:
+            self.status.setText("None of these recordings has a transcript here.")
+            return
+        people = list(b["meta"].get("branch_speakers") or [])
+        first_time = not people
+        if first_time:                     # start from names already given
+            people = list(dict.fromkeys(r[3] for r in rows if r[3] != r[2]))
+        assigned = {}
+        for i, (letter, stem, lab, name, *_r) in enumerate(rows):
+            got = (mapping.get(stem) or {}).get(lab)
+            if got:
+                assigned[i] = got
+            elif first_time and name in people:
+                assigned[i] = name
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Speakers \u00b7 {b['name']}")
+        dlg.resize(820, 520)
+        v = QVBoxLayout(dlg)
+        v.addWidget(self._label("People in these meetings, one per line"))
+        box = QPlainTextEdit("\n".join(people))
+        box.setPlaceholderText("Alex\nSam")
+        box.setMaximumHeight(110)
+        v.addWidget(box)
+        table = QTableWidget(len(rows), 5)
+        table.setHorizontalHeaderLabels(["", "Meeting", "Speaker", "Says", "In the report"])
+        table.verticalHeader().hide()
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        table.setStyleSheet(       # the theme draws no tick boxes; make them visible
+            f"QTableWidget::indicator {{ width: 14px; height: 14px; border-radius: 3px;"
+            f" border: 1px solid {VIEW[THEME]['muted']}; background: transparent; }}"
+            f"QTableWidget::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}")
+        th = table.horizontalHeader()
+        for col, mode in enumerate(["c", "c", "c", "s", "c"]):
+            th.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch if mode == "s"
+                                    else QHeaderView.ResizeMode.ResizeToContents)
+        for i, (letter, stem, lab, name, sample, start, rec) in enumerate(rows):
+            tick = QTableWidgetItem()
+            tick.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            tick.setCheckState(Qt.CheckState.Unchecked)
+            table.setItem(i, 0, tick)
+            meet = QTableWidgetItem(letter)
+            meet.setToolTip(rec["name"])
+            table.setItem(i, 1, meet)
+            table.setItem(i, 2, QTableWidgetItem(name))
+            says = QTableWidgetItem(sample)
+            says.setToolTip(f"Click to hear it ({int(start) // 60}:{int(start) % 60:02d})")
+            table.setItem(i, 3, says)
+            table.setItem(i, 4, QTableWidgetItem(""))
+        v.addWidget(table, 1)
+
+        def names():
+            return list(dict.fromkeys(l.strip() for l in box.toPlainText().splitlines() if l.strip()))
+
+        def shown():
+            ok = names()
+            for i, r in enumerate(rows):
+                cell = table.item(i, 4)
+                if assigned.get(i) in ok:
+                    cell.setText(assigned[i])
+                    cell.setForeground(QColor(VIEW[THEME]["ink"]))
+                else:
+                    cell.setText(f"{r[3]} ({r[0]})")
+                    cell.setForeground(QColor(VIEW[THEME]["muted"]))
+            pick.blockSignals(True)
+            was = pick.currentText()
+            pick.clear()
+            pick.addItems(ok)
+            if was in ok:
+                pick.setCurrentText(was)
+            pick.blockSignals(False)
+            assign.setEnabled(bool(ok))
+
+        def ticked():
+            return [i for i in range(len(rows))
+                    if table.item(i, 0).checkState() == Qt.CheckState.Checked]
+
+        def do_assign():
+            name = pick.currentText().strip()
+            if not name:
+                return
+            for i in ticked():
+                assigned[i] = name
+                table.item(i, 0).setCheckState(Qt.CheckState.Unchecked)
+            shown()
+
+        def do_clear():
+            for i in ticked():
+                assigned.pop(i, None)
+                table.item(i, 0).setCheckState(Qt.CheckState.Unchecked)
+            shown()
+
+        def hear(i, col):
+            if col == 3:
+                self.play_from(int(rows[i][5] * 1000), rows[i][6])
+
+        row = QHBoxLayout()
+        row.addWidget(self._label("Ticked speakers are"))
+        pick = QComboBox()
+        pick.setMinimumWidth(180)
+        row.addWidget(pick)
+        assign = QPushButton("Assign")
+        assign.clicked.connect(do_assign)
+        row.addWidget(assign)
+        clear = QPushButton("Unassign")
+        clear.clicked.connect(do_clear)
+        row.addWidget(clear)
+        row.addStretch(1)
+        v.addLayout(row)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Save
+                                | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        v.addWidget(btns)
+        box.textChanged.connect(shown)
+        table.cellClicked.connect(hear)
+        shown()
+        self._speakers_dlg = dlg           # for tests to reach
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        self.player.pause()
+        if not accepted:
+            return
+        ok = names()
+        new = {}
+        for i, r in enumerate(rows):
+            if assigned.get(i) in ok:
+                new.setdefault(r[1], {})[r[2]] = assigned[i]
+        try:
+            self.write_meta(b, branch_speakers=ok, speakers=new)
+        except OSError as e:
+            self.status.setText(f"Could not save the names: {e}")
+            return
+        self.show_branch(bid)
+        self.status.setText("Speakers saved. Write a report again to use them."
+                            if self.reports_of(b) else "Speakers saved.")
+
+    def show_branch(self, bid):
+        """A combination's overview: its meetings and who is who."""
+        b = self.load_branch(bid)
+        if not b:
+            self.cur_branch = None
+            return
+        self.cur_branch = bid
+        self.showing_report = None
+        self.marks, self.spans, self.mark_at = [], [], -1
+        self.cur_applied, self.cur_aside, self.cur_changed = [], [], False
+        self.viewer.setExtraSelections([])
+        mapping = b["meta"].get("speakers") or {}
+        md = [f"# {b['name']}", "", f"*Combined {b['when']:%b %d, %Y}*", "", "## Meetings"]
+        who = {}
+        for letter, stem, rec in self._members(b):
+            if not rec:
+                md.append(f"- **{letter}** \u00b7 not on this machine ({stem})")
+                continue
+            md.append(f"- **{letter}** \u00b7 {rec['name']} \u00b7 {rec['when']:%b %d, %H:%M}"
+                      + ("" if rec.get("segments") else " \u00b7 no transcript"))
+            names = rec["meta"].get("speakers") or {}
+            for lab in self.speaker_labels(rec):
+                own = names.get(lab) or lab
+                person = (mapping.get(stem) or {}).get(lab) or f"{own} ({letter})"
+                who.setdefault(person, []).append(f"{letter} {own}")
+        if who:
+            md += ["", "## Speakers"]
+            md += [f"- **{p}** \u00b7 {', '.join(src)}" for p, src in who.items()]
+        self.viewer.setHtml(report_html("\n".join(md)))
+        self.viewer_title.setText(f"COMBINED \u00b7 {b['name'].upper()}")
+        self.back_btn.hide()
+        self.edit_btn.hide()
+        self.orig_btn.hide()
+        self.speakers_btn.setEnabled(True)
+        self.pdf_btn.setEnabled(False)
+
     # ----------------------------------------------------------------- pdf
 
     def _save_pdf(self, doc, out):
@@ -3149,7 +3583,8 @@ class MeetcapWindow(QMainWindow):
         if not out.lower().endswith(".pdf"):
             out += ".pdf"
         draft = path.read_text()
-        cur, prov, applied, _ = report_revisions(draft, tx().load_edits(MEETINGS, rec["stem"]), rid)
+        cur, prov, applied, _ = report_revisions(
+            draft, tx().load_edits(rec.get("folder", MEETINGS), rec["stem"]), rid)
         lines = cur.splitlines()
         if applied:
             at = next((k for k, l in enumerate(lines) if l.startswith("*") and l.endswith("*")), 0)
@@ -3182,9 +3617,11 @@ class MeetcapWindow(QMainWindow):
         self._save_pdf(doc, out)
 
     def export_pdf(self):
-        rec = self.current_recording()
+        rec = self.report_rec()
         if rec and self.showing_report and Path(self.showing_report).exists():
             return self.export_report_pdf(rec, Path(self.showing_report))
+        if self.cur_branch:
+            return
         if not rec or not rec["transcript"]:
             return
         default = str(Path.home() / f"{rec['stem']}-transcript.pdf")

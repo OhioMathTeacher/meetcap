@@ -188,6 +188,18 @@ pieces and are then combined.
 A report is a draft. Every line carries a timestamp - click it in the app to
 hear that moment - because a model can misstate what was said.
 
+**Several meetings, one report.** On the Reports page, Ctrl-click two or more
+transcripts and press **Combine**. The combination gets its own place under
+**Combined** in the documents list, and a dialog asks who is who: type the
+people once, then tick the transcript speakers that are the same person and
+assign them a name. A speaker you leave unassigned keeps their own name, tagged
+with the meeting, so two people are never merged by accident. Timestamps in a
+combined report carry the meeting's letter - `[B 12:40]` - and play that
+meeting. The combination is one file in `meetings/combined/`, with its reports
+beside it; the recordings themselves are not changed.
+
+    meetcap-report run meetings/combined/<name>.json --type summary
+
 ## Hardware
 
 **Recording asks almost nothing.** Two ffmpeg processes writing 16 kHz mono;
