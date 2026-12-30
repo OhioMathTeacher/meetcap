@@ -24,7 +24,7 @@ from pathlib import Path
 from PyQt6.QtCore import (Qt, QByteArray, QEvent, QFileSystemWatcher, QLocale, QMarginsF, QPointF,
                           QProcess, QRectF, QSize, QSizeF, QThread, QTimer, QUrl, pyqtSignal)
 from PyQt6.QtGui import (QAbstractTextDocumentLayout, QAction, QFontMetricsF, QImage, QPageLayout, QPageSize, QPalette, QTextDocumentFragment, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
-                         QTextCharFormat, QTextCursor, QTextDocument,
+                         QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument,
                          QTextFrameFormat, QTextImageFormat, QTextLength,
                          QTextOption, QTextTableFormat)
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -411,24 +411,25 @@ def how_made(whisper, reports, transcript):
     if not reports and not transcript:
         return "", ""
     names = ", ".join(sorted({w for w in whisper if w}))
-    made = "Transcribed by a local AI model" + (f", Whisper {names}" if names else "") + "."
+    made = f"Transcribed locally by Whisper{' ' + names if names else ''}."
     known = sorted({r for r in reports if r})
     cloud = [r for r in known if "cloud" in r.lower()]
     local = [r for r in known if r not in cloud]
     if local:
-        made += f" Drafted by {', '.join(local)}, also local."
+        made += f" Drafted locally by {', '.join(local)}."
     if cloud:
         made += f" Drafted by {', '.join(cloud)}, a cloud AI model."
     if cloud or None in reports:
         return made, ""
-    what = "this report" if reports else "this transcript"
-    return made, (f"No data was shared beyond the local model{'s' if local else ''} "
-                  f"to make {what}.")
+    if not reports:
+        return made, "No data was shared beyond this model."
+    return made, "No data was shared beyond the local models to make this report."
 
 
-def insert_header(doc, h, made, private, text=""):
-    """The header across the top of page 1: whose it is, how it was made and
-    the link to meetcap. `text` is the header's own line, for a document whose
+def insert_header(doc, h, made, kind, text=""):
+    """The header across the top of page 1: whose it is on the left; on the
+    right what it is, the link to meetcap and how it was made, level with the
+    foot of the logo. `text` is the header's own line, for a document whose
     footer does not carry it."""
     top = QTextCursor(doc)
     top.movePosition(QTextCursor.MoveOperation.Start)
@@ -439,14 +440,14 @@ def insert_header(doc, h, made, private, text=""):
     box.setBottomMargin(14)
     box.setWidth(QTextLength(QTextLength.Type.PercentageLength, 100))
     box.setColumnWidthConstraints([
-        QTextLength(QTextLength.Type.PercentageLength, 27),
-        QTextLength(QTextLength.Type.PercentageLength, 73)])
+        QTextLength(QTextLength.Type.PercentageLength, 28),
+        QTextLength(QTextLength.Type.PercentageLength, 72)])
     table = top.insertTable(1, 2, box)
     for col in (0, 1):
         cell = table.cellAt(0, col)
         f = cell.format().toTableCellFormat()
-        f.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignMiddle)
-        f.setBottomPadding(8)
+        f.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignBottom)
+        f.setBottomPadding(7)
         f.setBottomBorder(1)
         f.setBottomBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
         f.setBottomBorderBrush(QColor(ACCENT))
@@ -467,17 +468,16 @@ def insert_header(doc, h, made, private, text=""):
         left.insertText(h["name"], _fmt(12, "#111111", bold=True))
 
     cur = table.cellAt(0, 1).firstCursorPosition()
-    lines = [(made, _fmt(8, "#111111", bold=True)), (private, _fmt(8, "#555555")),
-             ("   \u00b7   ".join(t for t in (text, f"Made with meet[cap]: {MEETCAP_URL}") if t),
-              _fmt(8, "#555555"))]
-    first = True
-    for text, f in lines:
-        if not text:
-            continue
-        if not first:
+    right = QTextBlockFormat()
+    right.setAlignment(Qt.AlignmentFlag.AlignRight)
+    cur.setBlockFormat(right)
+    lines = [(kind, _fmt(9, "#111111", bold=True)), (text, _fmt(8, "#555555")),
+             (f"Made with meet[cap]: {MEETCAP_URL}", _fmt(8, "#555555")),
+             (made, _fmt(8, "#555555"))]
+    for k, (t, f) in enumerate(x for x in lines if x[0]):
+        if k:
             cur.insertBlock()
-        insert_linked(cur, text, f)
-        first = False
+        insert_linked(cur, t, f)
 
 
 def insert_linked(cur, text, fmt):
@@ -4670,8 +4670,9 @@ class Builder(QDialog):
         return {"header": self.headers[self.header.currentData()], "made": made, "private": private,
                 "title": self.title.text().strip() or self.rec["name"], "date": date,
                 "people": self.people.text().strip(), "middle": middle,
-                "ai_note": ("Parts of this report were drafted by an AI model. Times refer to the recording."
-                            if models else "")}
+                "kind": "Meeting report" if models or not has_tr else "Meeting transcript",
+                "ai_note": (f"Parts of this report were drafted by an AI model. Times refer to the "
+                            f"recording. {private}".strip() if models else "")}
 
     def document(self, beside="", only_transcript=False):
         """`beside` names the file the transcript is saved in, when a link
@@ -4709,7 +4710,7 @@ class Builder(QDialog):
         if d["people"]:
             line(d["people"], _fmt(9, "#555555"), 1)
         if d["header"]["id"] == "none" and d["made"]:
-            line(f"{d['made']} {d['private']}".strip(), _fmt(8, "#555555"), 1)
+            line(f"{d['made']} {'' if d['ai_note'] else d['private']}".strip(), _fmt(8, "#555555"), 1)
         lone = len(d["middle"]) == 1
         for kind, title, content, extra, fixes in d["middle"]:
             if kind == "words":
@@ -4745,7 +4746,8 @@ class Builder(QDialog):
             line(d["ai_note"], _fmt(8, "#777777"), 18)
         if d["header"]["id"] != "none":
             said = self.foot.currentData() in ("same", d["header"]["id"])
-            insert_header(doc, d["header"], d["made"], d["private"],
+            insert_header(doc, d["header"], " ".join(
+                          t for t in (d["made"], "" if d["ai_note"] else d["private"]) if t), d["kind"],
                           "" if said else d["header"]["text"])
         return doc
 
@@ -4755,7 +4757,7 @@ class Builder(QDialog):
         out = []
         if h["id"] != "none":
             out += [f"**{h['name']}**  "]
-        out += [f"{t}  " for t in (d["made"], d["private"]) if t]
+        out += [f"{t}  " for t in (d["made"], "" if d["ai_note"] else d["private"]) if t]
         if h["id"] != "none":
             out += [f"Made with meet[cap]: {MEETCAP_URL}"]
         out += ["", "---", ""] if out else []

@@ -26,8 +26,8 @@ transcripts made before those timings existed still follow along.
 
 **Report builder** (or **PDF** on a recording's row) puts together something to
 send, with the pages as they will print beside it. A report is a header, a title,
-a stack of blocks and a footer. **Add block** offers a summary, action items and
-the rest, your own words, the full transcript, or a link to it. A local model
+a stack of blocks and a footer. **Add block** offers themes, a summary, action
+items and the rest, your own words, the full transcript, or a link to it. A local model
 writes a block when you add it. With no address, the link block saves the
 transcript as its own file beside the report. The layout is remembered for the
 next meeting. Save as PDF or Markdown.
@@ -38,8 +38,8 @@ the quiet spells to check by ear. Blocks are written from the part you chose.
 
 Headers are yours to make (**New**): a name, a line of text and a logo, kept in
 `~/.config/meetcap/headers`. The line saying which models made the document is
-written by meetcap, and it says "No data was shared beyond the local model" only
-when every model is known to be local.
+written by meetcap, and it says that no data was shared only when every
+model is known to be local.
 
 When you press **Start recording**, a notice pops up with words to say aloud or
 paste into the meeting chat, and a **Copy notice** button. Change the wording in
@@ -185,7 +185,7 @@ Files are removed by name, never by pattern, and only once the transcript is her
 
 ## Reports
 
-Draft reports from a transcript - decisions, action items, a summary, a topic
+Draft reports from a transcript - themes, decisions, action items, a summary, a topic
 outline - written by a local model under [Ollama](https://ollama.com) on the
 transcribing machine, reached through ssh so no port is opened and the
 transcript stays on your machines.
