@@ -25,7 +25,8 @@ from PyQt6.QtCore import (Qt, QByteArray, QEvent, QFileSystemWatcher, QPointF,
                           QProcess, QRectF, QSize, QThread, QTimer, QUrl, pyqtSignal)
 from PyQt6.QtGui import (QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
                          QTextCharFormat, QTextCursor, QTextDocument,
-                         QTextOption)
+                         QTextFrameFormat, QTextImageFormat, QTextLength,
+                         QTextOption, QTextTableFormat)
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtPrintSupport import QPrinter
 from PyQt6.QtSvg import QSvgRenderer
@@ -322,6 +323,60 @@ def _fmt(size=None, color=None, bold=False):
     if bold:
         f.setFontWeight(700)
     return f
+
+
+MEETCAP_URL = "github.com/OhioMathTeacher/meetcap"
+TEA_URL = "mathaiproject.org"
+
+
+def letterhead(doc, model=""):
+    """The meet[cap] line across the top of an exported transcript.
+
+    It says how the transcript was made, and only that: meetcap runs Whisper on
+    the user's own machines (this one, or the box named in the `remote` file),
+    but cannot speak for the meeting app or for what is done with the PDF later.
+    """
+    small = lambda color="#555555", bold=False: _fmt(7.2, color, bold)
+    top = QTextCursor(doc)
+    top.movePosition(QTextCursor.MoveOperation.Start)
+    box = QTextTableFormat()
+    box.setBorder(0)
+    box.setCellPadding(0)
+    box.setCellSpacing(0)
+    box.setBottomMargin(12)
+    box.setWidth(QTextLength(QTextLength.Type.PercentageLength, 100))
+    box.setColumnWidthConstraints([
+        QTextLength(QTextLength.Type.PercentageLength, 23),
+        QTextLength(QTextLength.Type.PercentageLength, 77)])
+    table = top.insertTable(1, 2, box)
+    for col in (0, 1):
+        cell = table.cellAt(0, col)
+        f = cell.format().toTableCellFormat()
+        f.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignMiddle)
+        f.setBottomPadding(6)
+        f.setBottomBorder(1)
+        f.setBottomBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
+        f.setBottomBorderBrush(QColor(ACCENT))
+        cell.setFormat(f)
+
+    pix = wordmark_pixmap("light", 28, dpr=6.0)
+    doc.addResource(QTextDocument.ResourceType.ImageResource.value,
+                    QUrl("meetcap:wordmark"), pix.toImage())
+    img = QTextImageFormat()
+    img.setName("meetcap:wordmark")
+    img.setHeight(28)
+    img.setWidth(28 * pix.width() / pix.height())
+    table.cellAt(0, 0).firstCursorPosition().insertImage(img)
+
+    cur = table.cellAt(0, 1).firstCursorPosition()
+    cur.insertText("Transcribed by a local AI model" + (f", Whisper {model}" if model else "")
+                   + ".", small("#111111", bold=True))
+    cur.insertBlock()
+    cur.insertText("No data was shared beyond the local model to make this transcript.", small())
+    cur.insertBlock()
+    cur.insertText(MEETCAP_URL, small("#1a4f8a"))
+    cur.insertText("   \u00b7   Technology Educator Alliance: ", small())
+    cur.insertText(TEA_URL, small("#1a4f8a"))
 
 
 def fill_transcript(doc, segs, title="", subtitle="", printing=False, spans=None, names=None):
@@ -3639,8 +3694,6 @@ class MeetcapWindow(QMainWindow):
         self.show_original = keep
         when = rec["when"].strftime("%A %d %B %Y, %H:%M")
         made = self.transcript_model(rec)
-        if made:
-            when += f"   \u00b7   Transcribed by Whisper {made}"
         names = rec["meta"].get("speakers") or {}
         if segs:
             if self.cur_applied:
@@ -3673,6 +3726,7 @@ class MeetcapWindow(QMainWindow):
             except OSError as e:
                 QMessageBox.warning(self, "meetcap", f"Could not read it: {e}")
                 return
+        letterhead(doc, made)
 
         printer = QPrinter(QPrinter.PrinterMode.HighResolution)
         printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
