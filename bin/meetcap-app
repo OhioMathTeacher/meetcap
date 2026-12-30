@@ -17,23 +17,23 @@ import shutil
 import signal
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
-from PyQt6.QtCore import (Qt, QByteArray, QEvent, QFileSystemWatcher, QPointF,
-                          QProcess, QRectF, QSize, QThread, QTimer, QUrl, pyqtSignal)
-from PyQt6.QtGui import (QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
+from PyQt6.QtCore import (Qt, QByteArray, QEvent, QFileSystemWatcher, QLocale, QMarginsF, QPointF,
+                          QProcess, QRectF, QSize, QSizeF, QThread, QTimer, QUrl, pyqtSignal)
+from PyQt6.QtGui import (QAbstractTextDocumentLayout, QAction, QFontMetricsF, QImage, QPageLayout, QPageSize, QPalette, QTextDocumentFragment, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut,
                          QTextCharFormat, QTextCursor, QTextDocument,
                          QTextFrameFormat, QTextImageFormat, QTextLength,
                          QTextOption, QTextTableFormat)
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
-from PyQt6.QtPrintSupport import QPrinter
+from PyQt6.QtPrintSupport import QPrinter, QPrintPreviewWidget
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-    QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QPlainTextEdit, QToolTip,
-    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QSlider,
+    QFormLayout, QFrame, QGraphicsView, QHBoxLayout, QHeaderView, QInputDialog, QPlainTextEdit, QToolTip,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QScrollArea, QMenu, QMessageBox, QPushButton, QSlider,
     QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTextBrowser, QTextEdit,
     QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
@@ -328,55 +328,367 @@ def _fmt(size=None, color=None, bold=False):
 MEETCAP_URL = "github.com/OhioMathTeacher/meetcap"
 TEA_URL = "mathaiproject.org"
 
+# ------------------------------------------------------ the report builder
+#
+# A document is a header, a title, a stack of blocks (reports, the user's own
+# words, the transcript or a link to it) and a footer. The preview and the PDF are painted by the
+# same function, so what is shown is what is saved.
+#
+# Headers are the user's: one JSON file each in HEADERS, with an optional logo
+# beside it: {"name": "...", "text": "...", "logo": "file.svg"}. The words on
+# how the document was made are never the user's to write: how_made() works
+# them out from what is in it.
 
-def letterhead(doc, model=""):
-    """The meet[cap] line across the top of an exported transcript.
+HEADERS = NOTICE_DIR / "headers"
+BUILDER_FILE = NOTICE_DIR / "builder.json"     # last header, footer and layout
+FIRST_BLOCKS = ["summary", "action-items"]     # reports in a first document, then the link
+WEB = re.compile(r"(https?://\S+|(?:[a-z0-9-]+\.)+(?:org|com|edu|net|gov|io|dev)\b(?:/\S*)?)", re.I)
+OWN_HEADER = {"id": "meetcap", "name": "meet[cap]",
+              "text": f"Technology Educator Alliance: {TEA_URL}"}
+DPI = 96                                       # documents are laid out at this
 
-    It says how the transcript was made, and only that: meetcap runs Whisper on
-    the user's own machines (this one, or the box named in the `remote` file),
-    but cannot speak for the meeting app or for what is done with the PDF later.
+
+def load_headers():
+    """The header choices: none, meetcap's own, then the user's by name."""
+    mine = []
+    for f in sorted(HEADERS.glob("*.json")) if HEADERS.is_dir() else []:
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(d, dict) and d.get("name"):
+            mine.append({"id": f.stem, "name": str(d["name"]), "text": str(d.get("text") or ""),
+                         "logo": str(d.get("logo") or "")})
+    return [{"id": "none", "name": "No header", "text": ""}, OWN_HEADER,
+            *sorted(mine, key=lambda h: h["name"].lower())]
+
+
+def header_logo(h, box_w=165, box_h=38):
+    """(image, width, height) of a header's logo fitted to the box, or None."""
+    if h["id"] == OWN_HEADER["id"]:
+        pix = wordmark_pixmap("light", box_h, dpr=6.0)
+        img, w0, h0 = pix.toImage(), 4.0, 1.0
+    elif h.get("logo"):
+        path = HEADERS / Path(h["logo"]).name
+        if path.suffix.lower() == ".svg":
+            r = QSvgRenderer(str(path))
+            vb = r.viewBoxF()
+            if not r.isValid() or vb.isEmpty():
+                return None
+            w0, h0 = vb.width(), vb.height()
+            k = 1000 / max(w0, h0)
+            img = QImage(int(w0 * k), int(h0 * k), QImage.Format.Format_ARGB32)
+            img.fill(0)
+            painter = QPainter(img)
+            r.render(painter)
+            painter.end()
+        else:
+            img = QImage(str(path))
+            if img.isNull():
+                return None
+            w0, h0 = img.width(), img.height()
+    else:
+        return None
+    k = min(box_w / w0, box_h / h0)
+    return img, w0 * k, h0 * k
+
+
+def report_model(text):
+    """The model a report says drafted it, or None when it does not say."""
+    m = re.search(r"^\*Draft by (.+?), \d{4}-\d\d-\d\d", text, re.M)
+    return m.group(1) if m else None
+
+
+def how_made(whisper, reports, transcript):
+    """(what made it, the privacy line) for a document.
+
+    whisper: the Whisper models behind the transcripts; reports: the model that
+    drafted each report in the document (None where it is not recorded);
+    transcript: whether the transcript itself is in it. The privacy line is
+    given only when every model is known to have run locally: Ollama also lists
+    models that run on its own servers, named with "cloud".
     """
-    small = lambda color="#555555", bold=False: _fmt(7.2, color, bold)
+    if not reports and not transcript:
+        return "", ""
+    names = ", ".join(sorted({w for w in whisper if w}))
+    made = "Transcribed by a local AI model" + (f", Whisper {names}" if names else "") + "."
+    known = sorted({r for r in reports if r})
+    cloud = [r for r in known if "cloud" in r.lower()]
+    local = [r for r in known if r not in cloud]
+    if local:
+        made += f" Drafted by {', '.join(local)}, also local."
+    if cloud:
+        made += f" Drafted by {', '.join(cloud)}, a cloud AI model."
+    if cloud or None in reports:
+        return made, ""
+    what = "this report" if reports else "this transcript"
+    return made, (f"No data was shared beyond the local model{'s' if local else ''} "
+                  f"to make {what}.")
+
+
+def insert_header(doc, h, made, private, text=""):
+    """The header across the top of page 1: whose it is, how it was made and
+    the link to meetcap. `text` is the header's own line, for a document whose
+    footer does not carry it."""
     top = QTextCursor(doc)
     top.movePosition(QTextCursor.MoveOperation.Start)
     box = QTextTableFormat()
     box.setBorder(0)
     box.setCellPadding(0)
     box.setCellSpacing(0)
-    box.setBottomMargin(12)
+    box.setBottomMargin(14)
     box.setWidth(QTextLength(QTextLength.Type.PercentageLength, 100))
     box.setColumnWidthConstraints([
-        QTextLength(QTextLength.Type.PercentageLength, 23),
-        QTextLength(QTextLength.Type.PercentageLength, 77)])
+        QTextLength(QTextLength.Type.PercentageLength, 27),
+        QTextLength(QTextLength.Type.PercentageLength, 73)])
     table = top.insertTable(1, 2, box)
     for col in (0, 1):
         cell = table.cellAt(0, col)
         f = cell.format().toTableCellFormat()
         f.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignMiddle)
-        f.setBottomPadding(6)
+        f.setBottomPadding(8)
         f.setBottomBorder(1)
         f.setBottomBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
         f.setBottomBorderBrush(QColor(ACCENT))
         cell.setFormat(f)
 
-    pix = wordmark_pixmap("light", 28, dpr=6.0)
-    doc.addResource(QTextDocument.ResourceType.ImageResource.value,
-                    QUrl("meetcap:wordmark"), pix.toImage())
-    img = QTextImageFormat()
-    img.setName("meetcap:wordmark")
-    img.setHeight(28)
-    img.setWidth(28 * pix.width() / pix.height())
-    table.cellAt(0, 0).firstCursorPosition().insertImage(img)
+    left = table.cellAt(0, 0).firstCursorPosition()
+    logo = header_logo(h)
+    if logo:
+        img, w, hh = logo
+        doc.addResource(QTextDocument.ResourceType.ImageResource.value,
+                        QUrl("meetcap:logo"), img)
+        f = QTextImageFormat()
+        f.setName("meetcap:logo")
+        f.setWidth(w)
+        f.setHeight(hh)
+        left.insertImage(f)
+    else:
+        left.insertText(h["name"], _fmt(12, "#111111", bold=True))
 
     cur = table.cellAt(0, 1).firstCursorPosition()
-    cur.insertText("Transcribed by a local AI model" + (f", Whisper {model}" if model else "")
-                   + ".", small("#111111", bold=True))
-    cur.insertBlock()
-    cur.insertText("No data was shared beyond the local model to make this transcript.", small())
-    cur.insertBlock()
-    cur.insertText(MEETCAP_URL, small("#1a4f8a"))
-    cur.insertText("   \u00b7   Technology Educator Alliance: ", small())
-    cur.insertText(TEA_URL, small("#1a4f8a"))
+    lines = [(made, _fmt(8, "#111111", bold=True)), (private, _fmt(8, "#555555")),
+             ("   \u00b7   ".join(t for t in (text, f"Made with meet[cap]: {MEETCAP_URL}") if t),
+              _fmt(8, "#555555"))]
+    first = True
+    for text, f in lines:
+        if not text:
+            continue
+        if not first:
+            cur.insertBlock()
+        insert_linked(cur, text, f)
+        first = False
+
+
+def insert_linked(cur, text, fmt):
+    """Text with its web addresses as links."""
+    for k, bit in enumerate(WEB.split(text)):
+        if k % 2:
+            tail = bit[len(bit.rstrip(".,;:)")):]
+            bit = bit[:len(bit) - len(tail)]
+            f = QTextCharFormat(fmt)
+            f.setAnchor(True)
+            f.setAnchorHref(bit if bit.lower().startswith("http") else f"https://{bit}")
+            f.setForeground(QColor("#1a4f8a"))
+            cur.insertText(bit, f)
+            bit = tail
+        if bit:
+            cur.insertText(bit, fmt)
+
+
+def link_boxes(doc, body):
+    """Where each link landed: (page, x0, y0, x1, y1, address), after layout."""
+    out, layout, block = [], doc.documentLayout(), doc.begin()
+    while block.isValid():
+        lay, top = block.layout(), layout.blockBoundingRect(block).topLeft()
+        it = block.begin()
+        while not it.atEnd():
+            frag = it.fragment()
+            it += 1
+            if not frag.charFormat().isAnchor():
+                continue
+            a = frag.position() - block.position()
+            b = a + frag.length()
+            for k in range(lay.lineCount()):
+                ln = lay.lineAt(k)
+                lo, hi = max(a, ln.textStart()), min(b, ln.textStart() + ln.textLength())
+                if lo < hi:
+                    x0, x1 = ln.cursorToX(lo)[0], ln.cursorToX(hi)[0]
+                    y = top.y() + ln.y()
+                    page = int(y // body)
+                    out.append((page, top.x() + x0, y - page * body, top.x() + x1,
+                                y - page * body + ln.height(), frag.charFormat().anchorHref()))
+        block = block.next()
+    return out
+
+
+def add_links(path, boxes, page_h, left, top):
+    """Make the links in a PDF that Qt wrote clickable. Qt gives every page an
+    empty list of annotations; this appends new lists, as PDF's own update
+    format allows, and touches nothing already in the file. If the file is not
+    laid out as expected it is left as it was."""
+    data = Path(path).read_bytes()
+    kids = re.search(rb"/Type /Pages\s*/Kids\s*\[(.*?)\]", data, re.S)
+    root = re.search(rb"/Root (\d+) 0 R", data)
+    size = re.search(rb"/Size (\d+)", data)
+    prev = re.search(rb"startxref\s+(\d+)\s+%%EOF\s*$", data)
+    if not (boxes and kids and root and size and prev):
+        return False
+    slots = []
+    for n in re.findall(rb"(\d+) 0 R", kids[1]):
+        m = re.search(rb"\n" + n + rb" 0 obj\s*<<\s*/Type /Page\s.*?/Annots (\d+) 0 R.*?endobj",
+                      data, re.S)
+        if not m:
+            return False
+        slots.append(int(m[1]))
+    lists = {}
+    for page, x0, y0, x1, y1, href in boxes:
+        if page >= len(slots):
+            return False
+        pt = 72 / DPI
+        uri = bytes(QUrl(href).toEncoded()).replace(b"\\", b"%5C").replace(b"(", b"%28").replace(b")", b"%29")
+        lists.setdefault(slots[page], []).append(
+            b"<< /Type /Annot /Subtype /Link /Border [0 0 0] /Rect [%.2f %.2f %.2f %.2f] "
+            b"/A << /S /URI /URI (%s) >> >>" % (left + x0 * pt, page_h - top - y1 * pt,
+                                                left + x1 * pt, page_h - top - y0 * pt, uri))
+    new, xref = b"", b"xref\n"
+    for num in sorted(lists):
+        xref += b"%d 1\n%010d 00000 n \n" % (num, len(data) + len(new))
+        new += b"%d 0 obj\n[\n%s\n]\nendobj\n" % (num, b"\n".join(lists[num]))
+    end = b"trailer\n<< /Size %s /Root %s 0 R /Prev %s >>\nstartxref\n%d\n%%%%EOF\n" % (
+        size[1], root[1], prev[1], len(data) + len(new))
+    Path(path).write_bytes(data + new + xref + end)
+    return True
+
+
+def paint_pages(doc, printer, footer="", numbers=True):
+    """Paint a document on a printer, page by page. The footer has the user's
+    line on the left, and today's date and the page number on the right."""
+    today = datetime.now()
+    today = f"{today:%B} {today.day}, {today.year}"
+    ref = QImage(1, 1, QImage.Format.Format_RGB32)
+    ref.setDotsPerMeterX(round(DPI / 0.0254))
+    ref.setDotsPerMeterY(round(DPI / 0.0254))
+    doc._ref = ref                             # Qt keeps only a pointer to it
+    layout = doc.documentLayout()
+    layout.setPaintDevice(ref)
+    page = printer.pageRect(QPrinter.Unit.Inch)
+    w, h = page.width() * DPI, page.height() * DPI
+    body = h - (34 if footer or numbers else 0)
+    doc.setPageSize(QSizeF(w, body))
+    n = doc.pageCount()
+    p = QPainter(printer)
+    p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+    k = printer.resolution() / DPI
+    p.scale(k, k)
+    font = QFont("sans-serif")
+    font.setPixelSize(11)
+    foot = []                                  # links in the footer, for add_links
+    for i in range(n):
+        if i:
+            printer.newPage()
+        p.save()
+        p.translate(0, -i * body)
+        ctx = QAbstractTextDocumentLayout.PaintContext()
+        ctx.clip = QRectF(0, i * body, w, body)
+        ctx.palette.setColor(QPalette.ColorRole.Text, QColor("#111111"))
+        p.setClipRect(ctx.clip)
+        layout.draw(p, ctx)
+        p.restore()
+        p.setFont(font)
+        p.setPen(QColor("#666666"))
+        strip = QRectF(0, body + 16, w, 18)
+        if footer or numbers:
+            p.fillRect(QRectF(0, body + 10, w, 1), QColor(ACCENT))
+        fm = QFontMetricsF(font)
+        right = f"{today}   \u00b7   Page {i + 1} of {n}" if numbers else ""
+        room = w - fm.horizontalAdvance(right) - 24
+        x = 0.0
+        for k, bit in enumerate(WEB.split(fm.elidedText(footer, Qt.TextElideMode.ElideRight, room))):
+            wide = fm.horizontalAdvance(bit)
+            p.setPen(QColor("#1a4f8a" if k % 2 else "#666666"))
+            p.drawText(QRectF(x, strip.y(), wide + 4, strip.height()),
+                       int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), bit)
+            if k % 2:
+                foot.append((i, x, strip.y(), x + wide, strip.bottom(),
+                             bit if bit.lower().startswith("http") else f"https://{bit}"))
+            x += wide
+        p.setPen(QColor("#666666"))
+        p.drawText(strip, int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), right)
+    p.end()
+    if printer.outputFileName():
+        full, m = printer.pageLayout().fullRect(QPageLayout.Unit.Point), printer.pageLayout().margins(QPageLayout.Unit.Point)
+        add_links(printer.outputFileName(), link_boxes(doc, body) + foot, full.height(), m.left(), m.top())
+    return n
+
+
+def page_printer(out=None):
+    """Letter where inches are used, A4 elsewhere."""
+    printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+    printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+    if out:
+        printer.setOutputFileName(str(out))
+    us = QLocale.system().measurementSystem() == QLocale.MeasurementSystem.ImperialUSSystem
+    printer.setPageSize(QPageSize(QPageSize.PageSizeId.Letter if us else QPageSize.PageSizeId.A4))
+    printer.setPageMargins(QMarginsF(0.75, 0.6, 0.75, 0.5), QPageLayout.Unit.Inch)
+    return printer
+
+
+PART = re.compile(r"-part-(\d+)-(\d+|end)$")       # a report on part of a recording
+GOODBYE = re.compile(r"\b(bye|goodbye|see you (next|later|soon|then|tomorrow|all)|talk soon|"
+                     r"take care|happy (new year|holidays)|good night|thanks for coming|"
+                     r"have a (good|great|nice) (day|night|evening|weekend|one))\b", re.I)
+
+
+def at(t):
+    """Seconds as the transcript shows them: 55:08."""
+    return f"{int(t) // 60}:{int(t) % 60:02d}"
+
+
+def quiet_spells(segs, least=4):
+    """Where nobody spoke, on either track, longest first: how long, the times
+    on each side, what was said around it, and whether people had just said
+    goodbye. Word times when there are any: a segment can stretch over a gap."""
+    said = []
+    for s in segs:
+        words, who = s.get("words") or [], s.get("speaker") or ""
+        if words:
+            said += [(float(w["start"]), float(w["end"]), w.get("word", ""), who) for w in words]
+        else:
+            said.append((float(s.get("start") or 0), float(s.get("end") or 0),
+                         " " + (s.get("text") or "").strip(), who))
+    said.sort()
+    out, end = [], None
+    for i, (a, b, _, _) in enumerate(said):
+        if end is not None and a - end >= least:
+            # one voice at a time: two people talking at once would interleave
+            voice = lambda part, who: " ".join("".join(t for _, _, t, w in part if w == who).split())
+            before = [w for w in said[max(0, i - 600):i] if w[0] >= end - 60]
+            after = said[i:i + 40]
+            out.append({"quiet": a - end, "end": int(end) + 1, "start": int(a),
+                        "before": voice(before, before[-1][3])[-90:] if before else "",
+                        "after": voice(after, after[0][3])[:90],
+                        "goodbye": any(GOODBYE.search(voice(before, who))
+                                       for who in {w[3] for w in before})})
+        end = b if end is None else max(end, b)
+    first, last = (said[0][0], end) if said else (0, 0)
+    for g in out:                               # two meetings need room on both sides
+        g["likely"] = (g["end"] - first > 120 and last - g["start"] > 120
+                       and (g["quiet"] >= 120 or (g["quiet"] >= 10 and g["goodbye"])))
+    return sorted(out, key=lambda g: (not g["likely"], -g["quiet"]))
+
+
+def clock(text):
+    """'55:08' or '1:02:03' as seconds; None when empty; ValueError if neither."""
+    text = text.strip()
+    if not text:
+        return None
+    if not re.fullmatch(r"\d+(:\d{1,2}){1,2}", text):
+        raise ValueError(text)
+    n = 0
+    for part in text.split(":"):
+        n = n * 60 + int(part)
+    return n
 
 
 def fill_transcript(doc, segs, title="", subtitle="", printing=False, spans=None, names=None):
@@ -740,6 +1052,14 @@ QLabel#rec { color: #e2564a; font-weight: 700; }
 QScrollBar:vertical { background: transparent; width: 10px; }
 QScrollBar::handle:vertical { background: #2c3340; border-radius: 5px; min-height: 30px; }
 QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
+QDialog#builder QPlainTextEdit, QDialog#builder QListWidget { background: #10131a;
+    border: 1px solid #2a3040; border-radius: 8px; padding: 6px; color: #e6e8ec; }
+QDialog#builder QListWidget::item { padding: 3px 2px; }
+QDialog#builder QFrame#block { background: #171a20; border: 1px solid #2a3040; border-radius: 8px; }
+QDialog#builder QLabel#blockname { font-weight: 600; }
+QDialog#builder QListWidget::item:selected { background: #223049; color: #e6e8ec; }
+QDialog#builder QCheckBox::indicator:unchecked {
+    border: 1px solid #8b93a1; border-radius: 3px; width: 12px; height: 12px; }
 """
 
 
@@ -1039,6 +1359,8 @@ class Card(QFrame):
 
 
 class MeetcapWindow(QMainWindow):
+    builder = None                  # the report builder, while it is open
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("meetcap")
@@ -1520,9 +1842,9 @@ class MeetcapWindow(QMainWindow):
         self.orig_btn.toggled.connect(self._toggle_original)
         self.orig_btn.hide()
         top.addWidget(self.orig_btn)
-        self.edit_btn = QPushButton("Edit report")
+        self.edit_btn = QPushButton("Edit block")
         self.edit_btn.setObjectName("row")
-        self.edit_btn.setToolTip("Correct this report; the draft is kept and every change is recorded")
+        self.edit_btn.setToolTip("Correct this block; the draft is kept and every change is recorded")
         self.set_icon(self.edit_btn, "pencil", "row")
         self.edit_btn.clicked.connect(self.edit_report)
         self.edit_btn.hide()
@@ -1541,20 +1863,13 @@ class MeetcapWindow(QMainWindow):
         self.back_btn.hide()
         self.back_btn.clicked.connect(self._back)
         top.addWidget(self.back_btn)
-        self.pdf_btn = QPushButton("Export PDF")
+        self.pdf_btn = QPushButton("Report builder")
         self.pdf_btn.setObjectName("row")
-        self.set_icon(self.pdf_btn, "file-down", "row")
-        self.pdf_btn.setToolTip("Save what is on screen as a PDF, to send")
+        self.set_icon(self.pdf_btn, "sparkles", "row")
+        self.pdf_btn.setToolTip("Build a report from blocks, with a header and footer, and save it as PDF or Markdown")
         self.pdf_btn.setEnabled(False)
         self.pdf_btn.clicked.connect(self.export_pdf)
         top.addWidget(self.pdf_btn)
-        self.reports_btn = QPushButton("Generate report \u25be")
-        self.set_icon(self.reports_btn, "sparkles", "row")
-        self.reports_btn.setObjectName("row")
-        self.reports_btn.setToolTip("Draft reports from this transcript, by a local model")
-        self.reports_menu = QMenu(self)
-        self.reports_btn.clicked.connect(self.open_reports_menu)
-        top.addWidget(self.reports_btn)
         v.addLayout(top)
         self.viewer = QTextBrowser()
         self.viewer.setToolTip("Click a word to play from there. Right-click a line to correct it.")
@@ -2810,7 +3125,7 @@ class MeetcapWindow(QMainWindow):
         pdf.setObjectName("row")
         pdf.setFixedWidth(42)
         pdf.setEnabled(bool(rec["transcript"]))
-        pdf.setToolTip("Export this transcript as a PDF" if rec["transcript"]
+        pdf.setToolTip("Build a PDF or Markdown file from this meeting" if rec["transcript"]
                        else "Transcribe it first")
         pdf.clicked.connect(lambda _=False, n=i: self.export_row(n))
         h.addWidget(pdf)
@@ -3112,8 +3427,8 @@ class MeetcapWindow(QMainWindow):
 
     def fetch_report_info(self, force=False):
         """Ask the report tool for types and models in the background. Asking
-        Ollama goes over ssh and takes a moment; doing it while a menu opens
-        froze the click, so the menu only ever reads what is already here."""
+        Ollama goes over ssh and takes a moment, so the builder opens at once
+        and fills in its report types when they arrive."""
         import time
         if getattr(self, "info_proc", None):
             return
@@ -3132,17 +3447,9 @@ class MeetcapWindow(QMainWindow):
             d = {}
         self.rp_info = (time.time(), d.get("types") or [], d.get("models") or [],
                         d.get("default"))
-        if self.reports_menu.isVisible():
-            self.build_reports_menu()
 
     def report_info(self):
         return self.rp_info or (0, [], [], None)
-
-    def open_reports_menu(self):
-        self.build_reports_menu()
-        self.reports_menu.popup(self.reports_btn.mapToGlobal(
-            self.reports_btn.rect().bottomLeft()))
-        self.fetch_report_info()
 
     def reports_of(self, rec):
         out = []
@@ -3152,58 +3459,32 @@ class MeetcapWindow(QMainWindow):
             except OSError:
                 continue
             title = first[2:].split(":", 1)[0].strip() if first.startswith("# ") else f.stem
+            part = PART.search(f.stem)
+            if part:
+                title += (f" ({at(int(part[1]))} to "
+                          f"{'the end' if part[2] == 'end' else at(int(part[2]))})")
             out.append((title, f))
         return out
-
-    def build_reports_menu(self):
-        menu = self.reports_menu
-        menu.clear()
-        rec = self.report_rec()
-        if not rec or not (rec.get("segments") or rec.get("branch")):
-            menu.addAction("Transcribe it first").setEnabled(False)
-            return
-        _, types, models, default = self.report_info()
-        if not self.rp_info:
-            menu.addAction("Checking the models\u2026").setEnabled(False)
-            return
-        busy = self.rp_proc is not None
-        for t in types:
-            a = menu.addAction(f"Write: {t['title']}")
-            a.setEnabled(not busy and bool(models))
-            a.triggered.connect(lambda _=False, i=t["id"]: self.run_report(i))
-        if busy:
-            menu.addAction("A report is being written\u2026").setEnabled(False)
-        have = self.reports_of(rec)
-        if have:
-            menu.addSeparator()
-            for title, f in have:
-                a = menu.addAction(f"Open: {title}")
-                a.triggered.connect(lambda _=False, f=f: self.show_report(f))
-        menu.addSeparator()
-        sub = menu.addMenu("Model")
-        if not models:
-            sub.addAction("Ollama not reachable").setEnabled(False)
-        for name in models:
-            a = sub.addAction(name)
-            a.setCheckable(True)
-            a.setChecked(name == default)
-            a.triggered.connect(lambda _=False, n=name: self.set_report_model(n))
 
     def set_report_model(self, name):
         subprocess.run([self.report_tool(), "set-model", name],
                        capture_output=True, text=True, timeout=10)
         if self.rp_info:                       # show the choice at once
             self.rp_info = (self.rp_info[0], self.rp_info[1], self.rp_info[2], name)
-        self.status.setText(f"Reports will use {name}.")
+        self.status.setText(f"Blocks will be written by {name}.")
 
-    def run_report(self, type_id):
+    def run_report(self, type_id, lo=None, hi=None):
         rec = self.report_rec()
         if not rec or self.rp_proc:
             return
         src = rec["path"] if rec.get("branch") else rec.get("segments")
         if not src:
             return
-        self.rp_out = rec.get("folder", MEETINGS) / f"{rec['stem']}-report-{type_id}.md"
+        part, times = "", []
+        if lo or hi:
+            part = f"-part-{lo or 0}-{hi or 'end'}"
+            times = ["--from", str(lo or 0)] + (["--to", str(hi)] if hi else [])
+        self.rp_out = rec.get("folder", MEETINGS) / f"{rec['stem']}-report-{type_id}{part}.md"
         self.rp_stem = rec["stem"]
         self.rp_branch = bool(rec.get("branch"))
         self.rp_proc = QProcess(self)
@@ -3211,8 +3492,8 @@ class MeetcapWindow(QMainWindow):
         self.rp_proc.readyRead.connect(self._read_rp)
         self.rp_proc.finished.connect(self._rp_finished)
         self.rp_last = ""
-        self.status.setText("Writing the report\u2026")
-        self.rp_proc.start(self.report_tool(), ["run", str(src), "--type", type_id])
+        self.status.setText("Writing the block\u2026")
+        self.rp_proc.start(self.report_tool(), ["run", str(src), "--type", type_id, *times])
 
     def _read_rp(self):
         if not self.rp_proc:
@@ -3222,14 +3503,18 @@ class MeetcapWindow(QMainWindow):
                 self.rp_last = line.strip()
                 if not line.startswith("Wrote "):
                     self.status.setText(self.rp_last)
+                    if self.builder:
+                        self.builder.note.setText(self.rp_last)
 
     def _rp_finished(self, code, _status):
         out, stem = self.rp_out, self.rp_stem
         self.rp_proc = None
         if code != 0 or not out or not out.exists():
-            self.status.setText(f"The report failed: {self.rp_last}")
+            self.status.setText(f"The block failed: {self.rp_last}")
+            if self.builder:
+                self.builder.report_done(out, self.rp_last or "it stopped early")
             return
-        self.status.setText(f"Report ready: {out.name}")
+        self.status.setText(f"Block ready: {out.name}")
         branch = getattr(self, "rp_branch", False)
         rec = (self.load_branch(stem) if branch
                else next((r for r in self.all_rows if r["stem"] == stem), None))
@@ -3238,7 +3523,9 @@ class MeetcapWindow(QMainWindow):
                                       fingerprint_text(out.read_text()))
         cur = self.current_recording()
         self.fill_tree()
-        if branch and self.cur_branch == stem:
+        if self.builder:                     # it is on top; leave the window behind it alone
+            self.builder.report_done(out)
+        elif branch and self.cur_branch == stem:
             self.show_report(out)
             self._select_branch(stem, str(out))
         elif not branch and not self.cur_branch and cur and cur["stem"] == stem:
@@ -3252,7 +3539,7 @@ class MeetcapWindow(QMainWindow):
         try:
             text = path.read_text()
         except OSError as e:
-            self.status.setText(f"Could not open the report: {e}")
+            self.status.setText(f"Could not open the block: {e}")
             return
         self.marks = []                      # word clicks belong to the transcript
         self.spans = []
@@ -3287,7 +3574,7 @@ class MeetcapWindow(QMainWindow):
         bar.setValue(was)
         first = text.split("\n", 1)[0]
         kind = first[2:].split(":", 1)[0] if first.startswith("# ") else path.stem
-        self.viewer_title.setText(f"REPORT \u00b7 {kind.upper()}"
+        self.viewer_title.setText(f"BLOCK \u00b7 {kind.upper()}"
                                   + (f" \u00b7 {rec['name'].upper()}" if rec else ""))
         self.showing_report = path
         self.back_btn.setText("Combined" if self.cur_branch else "Transcript")
@@ -3315,7 +3602,7 @@ class MeetcapWindow(QMainWindow):
         cur, _, _, _ = report_revisions(
             draft, tx().load_edits(rec.get("folder", MEETINGS), rec["stem"]), rid)
         dlg = QDialog(self)
-        dlg.setWindowTitle("Edit report")
+        dlg.setWindowTitle("Edit block")
         form = QVBoxLayout(dlg)
         hint = QLabel("Fix what the model got wrong. The draft is kept, and the "
                       "changed lines are marked as corrected.")
@@ -3344,7 +3631,7 @@ class MeetcapWindow(QMainWindow):
                                      "note": why.text().strip()}):
             self.show_report(path)
             self.fill_tree()
-            self.status.setText("Report corrected. The draft is kept, and the change is recorded.")
+            self.status.setText("Block corrected. The draft is kept, and the change is recorded.")
 
     # -------------------------------------------------------- combinations
     #
@@ -3467,7 +3754,7 @@ class MeetcapWindow(QMainWindow):
         box.setMaximumHeight(110)
         v.addWidget(box)
         table = QTableWidget(len(rows), 5)
-        table.setHorizontalHeaderLabels(["", "Meeting", "Speaker", "Says", "In the report"])
+        table.setHorizontalHeaderLabels(["", "Meeting", "Speaker", "Says", "In the block"])
         table.verticalHeader().hide()
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
@@ -3576,7 +3863,7 @@ class MeetcapWindow(QMainWindow):
             self.status.setText(f"Could not save the names: {e}")
             return
         self.show_branch(bid)
-        self.status.setText("Speakers saved. Write a report again to use them."
+        self.status.setText("Speakers saved. Write a block again to use them."
                             if self.reports_of(b) else "Speakers saved.")
 
     def show_branch(self, bid):
@@ -3613,128 +3900,960 @@ class MeetcapWindow(QMainWindow):
         self.edit_btn.hide()
         self.orig_btn.hide()
         self.speakers_btn.setEnabled(True)
-        self.pdf_btn.setEnabled(False)
+        self.pdf_btn.setEnabled(True)
 
     # ----------------------------------------------------------------- pdf
 
-    def _save_pdf(self, doc, out):
-        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
-        printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
-        printer.setOutputFileName(out)
-        doc.setPageSize(printer.pageRect(QPrinter.Unit.Point).size())
-        doc.print(printer)
-        self.status.setText(f"Saved {Path(out).name}")
-
-    def export_report_pdf(self, rec, path):
-        """The report as corrected, for sending: timestamps as plain (m:ss)
-        references, corrected lines marked, and every correction listed."""
-        import difflib, html as _html
-        rid = self.report_id(path, rec)
-        out, _ = QFileDialog.getSaveFileName(
-            self, "Export report as PDF",
-            str(Path.home() / f"{rec['stem']}-report-{rid}.pdf"), "PDF (*.pdf)")
-        if not out:
-            return
-        if not out.lower().endswith(".pdf"):
-            out += ".pdf"
-        draft = path.read_text()
-        cur, prov, applied, _ = report_revisions(
-            draft, tx().load_edits(rec.get("folder", MEETINGS), rec["stem"]), rid)
-        lines = cur.splitlines()
-        if applied:
-            at = next((k for k, l in enumerate(lines) if l.startswith("*") and l.endswith("*")), 0)
-            lines.insert(at + 1, f"*{tx().corrected_by(applied)}*")
-            prov = prov[:at + 1] + [None] + prov[at + 1:]
-        html = report_html("\n".join(lines), prov, printing=True)
-        if applied:
-            parts = ["<div style='font-family:sans-serif;color:#111;margin-top:18px;'>"
-                     "<div style='font-weight:bold;font-size:14px;'>Corrections</div>"]
-            for e in applied:
-                gone, came = [], []
-                for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
-                        None, e["before"].splitlines(), e["after"].splitlines()).get_opcodes():
-                    if tag != "equal":
-                        gone += e["before"].splitlines()[i1:i2]
-                        came += e["after"].splitlines()[j1:j2]
-                when = (e.get("at") or "").replace("T", " ")
-                parts.append(f"<p style='font-size:10px;margin:6px 0 0 0;'>{_html.escape(e.get('by', '?'))}, "
-                             f"{when}{'; ' + _html.escape(e['note']) if e.get('note') else ''}</p>")
-                import re
-                plain = lambda t: _html.escape(re.sub(TIMESTAMP, r"(\1)", t.strip()).removeprefix("- "))
-                for g in gone:
-                    parts.append(f"<p style='font-size:10px;margin:0 0 0 12px;color:#555;'>was: {plain(g)}</p>")
-                for c_ in came:
-                    parts.append(f"<p style='font-size:10px;margin:0 0 0 12px;'>now: {plain(c_)}</p>")
-            parts.append("</div>")
-            html += "".join(parts)
-        doc = QTextDocument()
-        doc.setHtml(html)
-        self._save_pdf(doc, out)
-
     def export_pdf(self):
+        """Open the report builder on what is on screen."""
         rec = self.report_rec()
-        if rec and self.showing_report and Path(self.showing_report).exists():
-            return self.export_report_pdf(rec, Path(self.showing_report))
-        if self.cur_branch:
+        path = Path(self.showing_report) if self.showing_report else None
+        if not rec or not (rec.get("transcript") or rec.get("branch")):
             return
-        if not rec or not rec["transcript"]:
+        keep, self.show_original = self.show_original, False   # sent copies are corrected
+        applied = self.cur_applied, self.cur_aside, self.cur_changed
+        try:
+            self.builder = Builder(self, rec, path)
+            self.builder.exec()
+        finally:
+            self.builder = None
+            self.show_original = keep
+            self.cur_applied, self.cur_aside, self.cur_changed = applied
+
+
+class Builder(QDialog):
+    """Header, title, blocks and footer on the left; the pages on the right."""
+
+    def __init__(self, win, rec, report=None):
+        super().__init__(win)
+        self.setObjectName("builder")
+        self.win, self.rec = win, rec
+        self.folder = rec.get("folder", MEETINGS)
+        self.state_file = self.folder / f"{rec['stem']}-builder.json"
+        saved = self._read(self.state_file)
+        self.words = saved.get("parts") or ({"whole": saved} if saved else {})
+        self.part = "whole"
+        saved = self.words.get("whole") or {}
+        self.queue, self.failed, self.complaint = [], {}, False
+        prefs = self._read(BUILDER_FILE)
+        self.setWindowTitle(f"Report builder: {rec['name']}")
+        self.resize(1240, 860)
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
+
+        form = QVBoxLayout()
+        form.setSpacing(7)
+
+        def heading(text):
+            lab = win._label(text, "h")
+            form.addSpacing(8)
+            form.addWidget(lab)
+
+        heading("HEADER")
+        row = QHBoxLayout()
+        self.header = QComboBox()
+        self.header.setMinimumWidth(120)
+        row.addWidget(self.header, 1)
+        self.edit_h = QPushButton("Edit")
+        self.edit_h.setObjectName("row")
+        self.edit_h.clicked.connect(lambda: self.edit_header(self.header.currentData()))
+        new = QPushButton("New")
+        new.setObjectName("row")
+        new.clicked.connect(lambda: self.edit_header(None))
+        row.addWidget(self.edit_h)
+        row.addWidget(new)
+        form.addLayout(row)
+        self._fill_headers(prefs.get("header") or OWN_HEADER["id"])
+
+        heading("TITLE")
+        self.title = QLineEdit(saved.get("title") or rec["name"])
+        form.addWidget(self.title)
+        self.people = QLineEdit(saved.get("people") or "")
+        self.people.setPlaceholderText("Who was there (optional)")
+        form.addWidget(self.people)
+
+        span = QHBoxLayout()
+        self.t_from = QLineEdit()
+        self.t_from.setPlaceholderText("start")
+        self.t_to = QLineEdit()
+        self.t_to.setPlaceholderText("end")
+        span.addWidget(win._label("From"))
+        span.addWidget(self.t_from)
+        span.addWidget(win._label("to"))
+        span.addWidget(self.t_to)
+        for w in (self.t_from, self.t_to):
+            w.setToolTip("A time such as 55:08, to use part of the recording")
+            w.setMinimumWidth(40)
+        find = QPushButton("Find breaks")
+        find.setObjectName("row")
+        find.setAutoDefault(False)
+        find.setToolTip("Show the quiet spells, to find where one meeting ends and the next begins")
+        find.clicked.connect(self.find_breaks)
+        span.addWidget(find)
+        self.which = QComboBox()
+        self.which.setMinimumWidth(120)
+        self.hint = win._label("")
+        self.hint.setWordWrap(True)
+        self.gaps = []
+        if rec.get("segments"):
+            self.gaps = quiet_spells(win.load_segments(rec))
+            heading("WHICH PART")
+            form.addWidget(self.which)
+            form.addLayout(span)
+            form.addWidget(self.hint)
+        if report and PART.search(report.stem):    # opened from a report on one part
+            m = PART.search(report.stem)
+            self.t_from.setText(at(int(m[1])) if int(m[1]) else "")
+            self.t_to.setText("" if m[2] == "end" else at(int(m[2])))
+        self._fill_which()
+
+        heading("BLOCKS")
+        self.block_box = QVBoxLayout()
+        self.block_box.setSpacing(6)
+        form.addLayout(self.block_box)
+        self.cards = []
+        row = QHBoxLayout()
+        self.add = QPushButton("Add block \u25be")
+        self.add.setAutoDefault(False)
+        self.add_menu = QMenu(self)
+        self.add.clicked.connect(self.open_add_menu)
+        row.addWidget(self.add)
+        row.addStretch(1)
+        self.missing = QPushButton("Write the missing blocks")
+        self.missing.setObjectName("row")
+        self.missing.setAutoDefault(False)
+        self.missing.clicked.connect(self.write_missing)
+        row.addWidget(self.missing)
+        form.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(win._label("Blocks written by"))
+        self.model = QComboBox()
+        self.model.setMinimumWidth(100)
+        self.model.setToolTip("The local model that writes the blocks")
+        self.model.activated.connect(lambda i: win.set_report_model(self.model.itemText(i)))
+        row.addWidget(self.model, 1)
+        form.addLayout(row)
+        self.blocks = self._saved_blocks(saved) or [
+            {"kind": b["kind"], "id": b.get("id", "")} for b in prefs.get("blocks") or []
+            if isinstance(b, dict) and b.get("kind")] or (
+            [{"kind": "report", "id": i} for i in FIRST_BLOCKS] + [{"kind": "link"}])
+        if rec.get("branch"):
+            self.blocks = [b for b in self.blocks if b["kind"] != "transcript"]
+        if report:
+            rid = PART.sub("", win.report_id(report, rec))
+            if not any(b.get("id") == rid for b in self.blocks):
+                self.blocks.insert(0, {"kind": "report", "id": rid})
+
+        heading("FOOTER")
+        self.foot = QComboBox()
+        self.foot.setMinimumWidth(120)
+        self._fill_foot(prefs.get("foot") or "same")
+        form.addWidget(self.foot)
+        self.footer = QLineEdit(prefs.get("footer") or "")
+        self.footer.setPlaceholderText("Footer text of your own (optional)")
+        form.addWidget(self.footer)
+        self.numbers = QCheckBox("Date and page numbers")
+        self.numbers.setChecked(prefs.get("numbers", True))
+        form.addWidget(self.numbers)
+        form.addStretch(1)
+
+        left = QWidget()
+        left.setLayout(form)
+        left.setMinimumWidth(0)
+        form.setContentsMargins(2, 0, 14, 0)
+        scroll = QScrollArea()
+        scroll.setWidget(left)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(max(390, left.minimumSizeHint().width() + 14))
+
+        self.printer = page_printer()
+        self.preview = QPrintPreviewWidget(self.printer)
+        self.preview.fitToWidth()
+        for view in self.preview.findChildren(QGraphicsView):
+            view.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.preview.paintRequested.connect(self._paint)
+
+        self.note = win._label("")
+        self.note.setWordWrap(True)
+        md = QPushButton("Save Markdown")
+        win.set_icon(md, "file-text", remember=False)
+        md.clicked.connect(self.save_md)
+        self.pdf = QPushButton("Save PDF")
+        self.pdf.setObjectName("record")
+        win.set_icon(self.pdf, "file-down", "white", remember=False)
+        self.pdf.clicked.connect(self.save_pdf)
+        for b in (md, self.pdf, new, self.edit_h):
+            b.setAutoDefault(False)
+        bar = QHBoxLayout()
+        bar.addWidget(self.note, 1)
+        bar.addWidget(md)
+        bar.addWidget(self.pdf)
+        right = QVBoxLayout()
+        right.addWidget(self.preview, 1)
+        right.addLayout(bar)
+        whole = QHBoxLayout(self)
+        whole.setContentsMargins(18, 14, 18, 16)
+        whole.addWidget(scroll)
+        whole.addLayout(right, 1)
+
+        self.timer = QTimer(self)              # redraw once typing pauses
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(350)
+        self.timer.timeout.connect(self.refresh)
+        kick = lambda *_: self.timer.start()
+        self.header.currentIndexChanged.connect(lambda *_: (self._header_buttons(), kick()))
+        for w in (self.title, self.people, self.t_from, self.t_to, self.footer):
+            w.textChanged.connect(kick)
+        self.foot.currentIndexChanged.connect(kick)
+        self.which.activated.connect(self._pick_part)
+        self.numbers.toggled.connect(kick)
+        self._header_buttons()
+        self.info = QTimer(self)               # the report types arrive in the background
+        self.info.setInterval(300)
+        self.info.timeout.connect(self._info_ready)
+        win.fetch_report_info()
+        self.info.start()
+        self._sync_part()
+        self._draw_blocks()
+
+    # --- which part of the recording
+
+    def span(self):
+        """(from, to) in seconds, None for an open end."""
+        return clock(self.t_from.text()) or None, clock(self.t_to.text())
+
+    def _fill_which(self):
+        """Whole recording, then each meeting between the likely breaks."""
+        cuts = sorted((g for g in self.gaps if g["likely"]), key=lambda g: g["end"])
+        self.choices = [("Whole recording", None, None)]
+        lo = None
+        for i, g in enumerate(cuts, 1):
+            self.choices.append((f"Meeting {i}: {at(lo or 0)} to {at(g['end'])}", lo, g["end"]))
+            lo = g["start"]
+        if cuts:
+            self.choices.append((f"Meeting {len(cuts) + 1}: {at(lo)} to the end", lo, None))
+            g = cuts[0]
+            said = " after goodbyes" if g["goodbye"] else ""
+            self.hint.setText(
+                f"This looks like {len(cuts) + 1} meetings: {g['quiet']:.0f} seconds of quiet "
+                f"at {at(g['end'])}{said}. Pick one in the menu above.")
+        self.hint.setVisible(bool(cuts))
+        self.which.clear()
+        for text, a, b in self.choices:
+            self.which.addItem(text)
+
+    def _pick_part(self, i):
+        if i < len(self.choices):
+            _, lo, hi = self.choices[i]
+            self.set_span(lo, hi)
+
+    def set_span(self, lo, hi):
+        self.t_from.setText(at(lo) if lo else "")
+        self.t_to.setText(at(hi) if hi else "")
+        self.refresh()
+
+    def _sync_part(self):
+        """Show the menu entry, title and words that belong to the times typed."""
+        lo, hi = self.span()
+        i = next((k for k, c in enumerate(self.choices) if c[1:] == (lo, hi)), -1)
+        while self.which.count() > len(self.choices):
+            self.which.removeItem(self.which.count() - 1)
+        if i < 0:
+            self.which.addItem("The times below")
+            i = self.which.count() - 1
+        self.which.setCurrentIndex(i)
+        part = "whole" if not (lo or hi) else f"{lo or 0}-{hi or 'end'}"
+        if part == self.part:
+            return False
+        self.words[self.part] = self._typed()
+        was, self.part = self.part, part
+        w = self.words.get(part)
+        if not w and was != "whole":           # from one meeting to another: keep the
+            w = {"blocks": [{k: b[k] for k in ("kind", "id") if b.get(k)}      # layout only
+                            for b in self.blocks if b["kind"] != "words"]}
+        if w:                                  # from the whole recording, keep what is typed
+            self.title.setText(w.get("title") or self.rec["name"])
+            self.people.setText(w.get("people") or "")
+            self.blocks = self._saved_blocks(w) or self.blocks
+        self.blocks = [dict(b) for b in self.blocks]
+        self.queue = []
+        return True
+
+    def refresh(self):
+        self.timer.stop()
+        try:
+            if self._sync_part():
+                self._draw_blocks()
+            self._statuses()
+        except ValueError:
+            pass                               # said under the preview
+        self.preview.updatePreview()
+
+    def find_breaks(self):
+        dlg = QDialog(self)
+        dlg.setObjectName("builder")
+        dlg.setWindowTitle("Find breaks")
+        dlg.resize(720, 480)
+        v = QVBoxLayout(dlg)
+        top = self.win._label("The longest quiet spells. One meeting often ends, and the next "
+                              "begins, at one of these.")
+        top.setWordWrap(True)
+        v.addWidget(top)
+        lst = QListWidget()
+        lst.setWordWrap(True)
+        for g in self.gaps[:10]:
+            mark = "   likely break" if g["likely"] else ""
+            lst.addItem(f"{at(g['end'])} to {at(g['start'])}   {g['quiet']:.0f} seconds{mark}\n"
+                        f"Before: \u2026{g['before']}\nAfter: {g['after']}\u2026")
+        if not self.gaps:
+            top.setText("No quiet spell of four seconds or more in this recording.")
+        v.addWidget(lst, 1)
+        row = QHBoxLayout()
+        play = QPushButton("Play it")
+        self.win.set_icon(play, "play", remember=False)
+        before, after = QPushButton("Use what is before"), QPushButton("Use what is after")
+        close = QPushButton("Close")
+        gap = lambda: self.gaps[lst.currentRow()]
+        play.clicked.connect(lambda: self.win.play_from(
+            max(0, gap()["end"] - 8) * 1000, self.rec))
+        before.clicked.connect(lambda: (self.set_span(None, gap()["end"]), dlg.accept()))
+        after.clicked.connect(lambda: (self.set_span(gap()["start"], None), dlg.accept()))
+        close.clicked.connect(dlg.reject)
+        for b in (play, before, after):
+            b.setEnabled(bool(self.gaps))
+        for b in (play, before, after, close):
+            b.setAutoDefault(False)
+            row.addWidget(b)
+        row.insertStretch(1, 1)
+        v.addLayout(row)
+        if self.gaps:
+            lst.setCurrentRow(0)
+        dlg.exec()
+
+    # --- the blocks
+    #
+    # A block is {"kind": "report", "id": type}, {"kind": "words", "text": ...},
+    # {"kind": "transcript"} or {"kind": "link", "url": ...}.
+
+    @staticmethod
+    def _saved_blocks(w):
+        """The blocks saved for a part; older files kept an opening and a closing."""
+        if w.get("blocks"):
+            return [dict(b) for b in w["blocks"] if isinstance(b, dict) and b.get("kind")]
+        old = [{"kind": "words", "text": w[k]} for k in ("opening", "closing") if w.get(k)]
+        return old + [{"kind": "transcript"}] if old else []
+
+    def _info_ready(self):
+        if self.win.rp_info and not self.win.info_proc:
+            self.info.stop()
+            _, _, models, default = self.win.report_info()
+            self.model.clear()
+            self.model.addItems(models or ["not reachable"])
+            self.model.setEnabled(bool(models))
+            self.model.setCurrentText(default or "")
+            self._draw_blocks()
+
+    def _file(self, rid):
+        lo, hi = self.span()
+        part = f"-part-{lo or 0}-{hi or 'end'}" if lo or hi else ""
+        return self.folder / f"{self.rec['stem']}-report-{rid}{part}.md"
+
+    def _types(self):
+        return {t["id"]: t["title"] for t in self.win.report_info()[1]}
+
+    def _name(self, b):
+        if b["kind"] == "report":
+            return self._types().get(b["id"]) or b["id"].replace("-", " ").capitalize()
+        return {"words": "Your own words", "transcript": "Full transcript",
+                "link": "Link to full transcript"}.get(b["kind"], b["kind"])
+
+    def open_add_menu(self):
+        menu = self.add_menu
+        menu.clear()
+        have = {b.get("id") for b in self.blocks if b["kind"] == "report"}
+        types = self._types()
+        if not types:
+            menu.addAction("Checking the kinds of block\u2026").setEnabled(False)
+        others = {PART.sub("", self.win.report_id(f, self.rec)): t
+                  for t, f in self.win.reports_of(self.rec)}
+        for rid, title in [*types.items(), *((r, f"{t} ({r})") for r, t in others.items()
+                                             if r not in types)]:
+            a = menu.addAction(title)
+            a.setEnabled(rid not in have)
+            a.triggered.connect(lambda _=False, r=rid: self.add_block({"kind": "report", "id": r}))
+        menu.addSeparator()
+        menu.addAction("Your own words").triggered.connect(
+            lambda _=False: self.add_block({"kind": "words", "text": ""}))
+        if self.rec.get("transcript"):
+            menu.addAction("Full transcript").triggered.connect(
+                lambda _=False: self.add_block({"kind": "transcript"}))
+        menu.addAction("Link to full transcript").triggered.connect(
+            lambda _=False: self.add_block({"kind": "link", "url": ""}))
+        menu.popup(self.add.mapToGlobal(self.add.rect().bottomLeft()))
+
+    def add_block(self, b):
+        """Put a block at the end. A report that is not written yet is written."""
+        self.blocks.append(b)
+        self._draw_blocks()
+        if b["kind"] == "report":
+            try:
+                if not self._file(b["id"]).exists():
+                    self.write(b["id"])
+            except ValueError:
+                pass
+        elif b["kind"] == "words":
+            self.cards[-1]["edit"].setFocus()
+        self.timer.start()
+
+    def _move(self, i, by):
+        j = i + by
+        if 0 <= j < len(self.blocks):
+            self.blocks[i], self.blocks[j] = self.blocks[j], self.blocks[i]
+            self._draw_blocks()
+            self.timer.start()
+
+    def _remove(self, i):
+        b = self.blocks.pop(i)
+        if b.get("id") in self.queue:
+            self.queue.remove(b["id"])
+        self._draw_blocks()
+        self.timer.start()
+
+    def _draw_blocks(self):
+        """One card per block. Rebuilt when the stack changes; _statuses keeps
+        the cards current in between, so a box being typed in is left alone."""
+        for c in self.cards:
+            self.block_box.removeWidget(c["card"])
+            c["card"].hide()
+            c["card"].deleteLater()
+        self.cards = []
+
+        def small(text, tip, act, on=True):
+            b = QPushButton(text)
+            b.setObjectName("row")
+            b.setAutoDefault(False)
+            b.setToolTip(tip)
+            b.setEnabled(on)
+            b.clicked.connect(lambda _=False: act())
+            return b
+        for i, b in enumerate(self.blocks):
+            card = QFrame()
+            card.setObjectName("block")
+            v = QVBoxLayout(card)
+            v.setContentsMargins(10, 6, 6, 6)
+            v.setSpacing(5)
+            row = QHBoxLayout()
+            row.setSpacing(4)
+            name = QLabel(self._name(b))
+            name.setObjectName("blockname")
+            row.addWidget(name)
+            row.addStretch(1)
+            c = {"card": card, "block": b}
+            if b["kind"] == "report":
+                c["write"] = small("Write", "", lambda b=b: self.write_block(b))
+                row.addWidget(c["write"])
+            for w in (small("\u2191", "Move up", lambda i=i: self._move(i, -1), i > 0),
+                      small("\u2193", "Move down", lambda i=i: self._move(i, 1), i < len(self.blocks) - 1),
+                      small("\u2715", "Take this block out of the report. What was written is kept.",
+                            lambda i=i: self._remove(i))):
+                w.setFixedWidth(28)
+                row.addWidget(w)
+            v.addLayout(row)
+            c["status"] = self.win._label("")
+            c["status"].setWordWrap(True)
+            v.addWidget(c["status"])
+            if b["kind"] == "words":
+                c["edit"] = e = QPlainTextEdit(b.get("text") or "")
+                e.setPlaceholderText("Start a line with # for a heading or - for a bullet.")
+                e.setFixedHeight(84)
+                e.textChanged.connect(lambda b=b, e=e: (b.update(text=e.toPlainText()), self.timer.start()))
+                v.addWidget(e)
+            elif b["kind"] == "link":
+                c["edit"] = e = QLineEdit(b.get("url") or "")
+                e.setPlaceholderText("Paste a web address (optional)")
+                e.textChanged.connect(lambda t, b=b: (b.update(url=t.strip()), self.timer.start()))
+                v.addWidget(e)
+            self.block_box.addWidget(card)
+            self.cards.append(c)
+        self._statuses()
+
+    def _busy(self, rid):
+        return bool(self.win.rp_proc and self.win.rp_out == self._file(rid))
+
+    def _statuses(self):
+        try:
+            self.span()
+        except ValueError:
             return
-        default = str(Path.home() / f"{rec['stem']}-transcript.pdf")
+        types, models = self._types(), self.win.report_info()[2]
+        left = 0
+        for c in self.cards:
+            b, say = c["block"], ""
+            if b["kind"] == "report":
+                f = self._file(b["id"])
+                have, can = f.exists(), b["id"] in types and bool(models)
+                busy, waiting = self._busy(b["id"]), b["id"] in self.queue
+                left += can and not have and not busy and not waiting
+                say = ("Being written\u2026" if busy else "Waiting its turn" if waiting else
+                       f"Failed: {self.failed[f]}" if f in self.failed else "" if have else
+                       "Not written yet" if can or not self.win.rp_info else
+                       "Not written yet, and the model cannot be reached" if b["id"] in types else
+                       "There is no such block for this part")
+                c["write"].setText("Write again" if have else "Write")
+                c["write"].setVisible(can and not busy and not waiting)
+                c["write"].setToolTip("Replace this block with a new draft" if have else
+                                      "Have the local model write this block")
+            elif b["kind"] == "link":
+                say = ("" if b.get("url") else
+                       "A combination has no transcript of its own, so this needs an address."
+                       if self.rec.get("branch") else
+                       "With no address, the transcript is saved as its own file beside this one.")
+            c["status"].setText(say)
+            c["status"].setVisible(bool(say))
+        self.missing.setVisible(left > 1)
+
+    def write_block(self, b):
+        try:
+            have = self._file(b["id"]).exists()
+        except ValueError:
+            return
+        if have and QMessageBox.question(
+                self, "Write again", "Replace this block with a new draft? The present draft is "
+                "deleted, and corrections made to it will no longer apply.") != QMessageBox.StandardButton.Yes:
+            return
+        self.write(b["id"])
+
+    def write_missing(self):
+        for c in self.cards:
+            b = c["block"]
+            if b["kind"] == "report" and b["id"] in self._types() and not self._file(b["id"]).exists():
+                self.write(b["id"])
+
+    def write(self, rid):
+        """Write a report on this part. They are written one at a time."""
+        if rid not in self._types() or not self.win.report_info()[2]:
+            return
+        if rid not in self.queue and not self._busy(rid):
+            self.failed.pop(self._file(rid), None)
+            self.queue.append(rid)
+        self._next_report()
+
+    def _next_report(self):
+        if self.queue and not self.win.rp_proc:
+            try:
+                self.win.run_report(self.queue.pop(0), *self.span())
+            except ValueError:
+                pass
+        self._statuses()
+
+    def report_done(self, out, error=""):
+        """The window says a report is finished, or why it is not."""
+        if error:
+            self.failed[out] = error
+        self.note.setText("")
+        self._next_report()
+        self.timer.start()
+
+    # --- what is remembered
+
+    @staticmethod
+    def _read(path):
+        try:
+            d = json.loads(path.read_text())
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _typed(self):
+        title = self.title.text().strip()
+        return {"title": "" if title == self.rec["name"] else title,
+                "people": self.people.text().strip(), "blocks": [dict(b) for b in self.blocks]}
+
+    def done(self, code):
+        """Closing keeps this meeting's document, and the layout for the next one."""
+        self.info.stop()
+        self.timer.stop()
+        self.words[self.part] = self._typed()
+        keep = {k: w for k, w in self.words.items() if any(w.values())}
+        try:
+            if keep or self.state_file.exists():
+                self.state_file.write_text(json.dumps({"parts": keep}, indent=1) + "\n")
+            NOTICE_DIR.mkdir(parents=True, exist_ok=True)
+            BUILDER_FILE.write_text(json.dumps(
+                {"header": self.header.currentData(), "footer": self.footer.text().strip(),
+                 "foot": self.foot.currentData(), "numbers": self.numbers.isChecked(),
+                 "blocks": [{k: b[k] for k in ("kind", "id") if b.get(k)}
+                            for b in self.blocks if b["kind"] != "words"]}, indent=1) + "\n")
+        except OSError as e:
+            self.win.status.setText(f"Could not remember the builder's settings: {e}")
+        super().done(code)
+
+    # --- headers
+
+    def _fill_headers(self, select):
+        self.header.blockSignals(True)
+        self.header.clear()
+        self.headers = {h["id"]: h for h in load_headers()}
+        for h in self.headers.values():
+            self.header.addItem(h["name"], h["id"])
+        i = self.header.findData(select)
+        self.header.setCurrentIndex(i if i >= 0 else self.header.findData(OWN_HEADER["id"]))
+        self.header.blockSignals(False)
+
+    def _fill_foot(self, select):
+        self.foot.blockSignals(True)
+        self.foot.clear()
+        self.foot.addItem("Same as the header", "same")
+        for h in self.headers.values():
+            self.foot.addItem("No branding" if h["id"] == "none" else h["name"], h["id"])
+        self.foot.setCurrentIndex(max(0, self.foot.findData(select)))
+        self.foot.blockSignals(False)
+
+    def footer_text(self):
+        """The line at the foot of every page: whose it is, then the user's own."""
+        pick = self.foot.currentData()
+        h = self.headers[self.header.currentData() if pick == "same" else pick]
+        # meetcap's own line already names the Technology Educator Alliance
+        brand = ([] if h["id"] == "none" else [h["text"]] if h["id"] == OWN_HEADER["id"]
+                 else [h["name"], h["text"]])
+        return "   \u00b7   ".join(t for t in (*brand, self.footer.text().strip()) if t)
+
+    def _header_buttons(self):
+        self.edit_h.setEnabled(self.header.currentData() not in ("none", OWN_HEADER["id"]))
+
+    def edit_header(self, hid):
+        h = self.headers.get(hid) or {"name": "", "text": "", "logo": ""}
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Edit header" if hid else "New header")
+        form = QFormLayout(dlg)
+        name = QLineEdit(h["name"])
+        text = QLineEdit(h["text"])
+        text.setPlaceholderText("A link or a short line, for example: example.org")
+        name.setMinimumWidth(360)
+        logo = QPushButton(h.get("logo") or "Choose a picture\u2026")
+        picked = []
+
+        def choose():
+            f, _ = QFileDialog.getOpenFileName(dlg, "Logo", str(Path.home()),
+                                               "Pictures (*.svg *.png *.jpg *.jpeg)")
+            if f:
+                picked[:] = [Path(f)]
+                logo.setText(Path(f).name)
+        logo.clicked.connect(choose)
+        form.addRow("Name", name)
+        form.addRow("Text", text)
+        form.addRow("Logo", logo)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Save
+                                | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        form.addRow(btns)
+        if dlg.exec() != QDialog.DialogCode.Accepted or not name.text().strip():
+            return
+        if not hid:
+            base = re.sub(r"[^a-z0-9]+", "-", name.text().lower()).strip("-") or "header"
+            hid, n = base, 2
+            while hid in self.headers:
+                hid, n = f"{base}-{n}", n + 1
+        try:
+            HEADERS.mkdir(parents=True, exist_ok=True)
+            keep = h.get("logo") or ""
+            if picked:
+                keep = hid + picked[0].suffix.lower()
+                if picked[0].resolve() != (HEADERS / keep).resolve():
+                    shutil.copyfile(picked[0], HEADERS / keep)
+            (HEADERS / f"{hid}.json").write_text(json.dumps(
+                {"name": name.text().strip(), "text": text.text().strip(), "logo": keep},
+                indent=1) + "\n")
+        except OSError as e:
+            QMessageBox.warning(self, "meetcap", f"Could not save the header: {e}")
+            return
+        self._fill_headers(hid)
+        self._fill_foot(self.foot.currentData())
+        self._header_buttons()
+        self.timer.start()
+
+    # --- the document
+
+    def segments(self):
+        """The corrected transcript, or the part asked for, and its corrections."""
+        lo, hi = self.span()
+        segs = self.win.load_segments(self.rec)
+        inside = lambda s: ((lo is None or float(s.get("start") or 0) >= lo)
+                            and (hi is None or float(s.get("start") or 0) < hi))
+        keep = tx().clip_segments(segs, lo, hi)
+        try:
+            raw = json.loads(self.rec["segments"].read_text()).get("segments") or []
+        except (OSError, ValueError, AttributeError):
+            raw = []
+        names = self.rec["meta"].get("speakers") or {}
+        fixes = []
+        for e in self.win.cur_applied:
+            sg = raw[e["seg"]] if 0 <= e.get("seg", -1) < len(raw) else {}
+            if not inside(sg):
+                continue
+            t0 = int(float(sg.get("start") or 0))
+            if e.get("field") == "speaker":
+                what = (f"moved from {names.get(e['before'], e['before'])} "
+                        f"to {names.get(e['after'], e['after'])}")
+            else:
+                what = f"\u201c{e['before'].strip()}\u201d \u2192 \u201c{e['after'].strip()}\u201d"
+            fixes.append(f"{at(t0)}  {what}  ({self._who(e)})")
+        return keep, fixes, names
+
+    @staticmethod
+    def _who(e):
+        return (f"{e.get('by', '?')}, {(e.get('at') or '').replace('T', ' ')}"
+                + (f"; {e['note']}" if e.get("note") else ""))
+
+    def report(self, path):
+        """(title, lines, per-line provenance, corrections, model) of a report."""
+        import difflib
+        path = Path(path)
+        draft = path.read_text()
+        rid = self.win.report_id(path, self.rec)
+        cur, prov, applied, _ = report_revisions(
+            draft, tx().load_edits(self.folder, self.rec["stem"]), rid)
+        lines = cur.splitlines()
+        title = path.stem
+        if lines and lines[0].startswith("# "):
+            title = lines[0][2:].split(":", 1)[0].strip()
+            lines, prov = lines[1:], prov[1:]
+        plain = lambda t: re.sub(TIMESTAMP, r"(\1)", t.strip()).removeprefix("- ")
+        fixes = []
+        for e in applied:
+            before, after = e["before"].splitlines(), e["after"].splitlines()
+            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, before, after).get_opcodes():
+                if tag != "equal":
+                    fixes.append(f"was: {' / '.join(map(plain, before[i1:i2])) or '(nothing)'}  "
+                                 f"now: {' / '.join(map(plain, after[j1:j2])) or '(removed)'}  "
+                                 f"({self._who(e)})")
+        return title, lines, prov, fixes, report_model(draft)
+
+    def whisper(self):
+        if self.rec.get("branch"):
+            return [self.win.transcript_model(r) for _, _, r in self.win._members(self.rec)
+                    if r and r.get("segments")]
+        return [self.win.transcript_model(self.rec)]
+
+    def gather(self, only_transcript=False):
+        """Everything in the document, once, for either format."""
+        middle, models, has_tr, self.left_out = [], [], False, []
+        for b in [{"kind": "transcript"}] if only_transcript else self.blocks:
+            if b["kind"] == "transcript":
+                segs, fixes, names = self.segments()
+                has_tr = True
+                middle.append(("transcript", "Transcript", segs, names, fixes))
+            elif b["kind"] == "words":
+                if (b.get("text") or "").strip():
+                    middle.append(("words", "", b["text"].strip(), None, []))
+            elif b["kind"] == "link":
+                if b.get("url") or not self.rec.get("branch"):
+                    has_tr = True
+                    middle.append(("link", "Full transcript", b.get("url") or "", None, []))
+            elif self._file(b["id"]).exists() and not self._busy(b["id"]):
+                title, lines, prov, fixes, model = self.report(self._file(b["id"]))
+                models.append(model)
+                # the header names the model, so the draft line is not repeated
+                keep = [k for k, l in enumerate(lines) if not l.startswith("*Draft by ")]
+                prov = [prov[k] if k < len(prov) else None for k in keep]
+                middle.append(("report", title, [lines[k] for k in keep], prov, fixes))
+            else:
+                self.left_out.append(self._name(b))
+        made, private = how_made(self.whisper(), models, has_tr)
+        when = self.rec["when"] + timedelta(seconds=self.span()[0] or 0)   # when this part began
+        hour = when.hour % 12 or 12
+        date = (f"{when:%A, %B} {when.day}, {when.year}" + ("" if self.rec.get("branch") else
+                f", {hour}:{when.minute:02d} {'am' if when.hour < 12 else 'pm'}"))
+        return {"header": self.headers[self.header.currentData()], "made": made, "private": private,
+                "title": self.title.text().strip() or self.rec["name"], "date": date,
+                "people": self.people.text().strip(), "middle": middle,
+                "ai_note": ("Parts of this report were drafted by an AI model. Times refer to the recording."
+                            if models else "")}
+
+    def document(self, beside="", only_transcript=False):
+        """`beside` names the file the transcript is saved in, when a link
+        block has no address."""
+        d = self.gather(only_transcript)
+        doc = QTextDocument()
+        doc.setDocumentMargin(0)
+        font = QFont("sans-serif")
+        font.setPointSizeF(10)
+        doc.setDefaultFont(font)
+        cur = QTextCursor(doc)
+        plain = QTextCursor(doc).blockFormat()
+
+        def line(text, f, above=0, indent=0):
+            b = type(plain)(plain)
+            b.setTopMargin(above)
+            b.setLeftMargin(indent)
+            if doc.isEmpty() and cur.position() == 0:
+                cur.setBlockFormat(b)
+            else:
+                cur.insertBlock(b, f)
+            insert_linked(cur, text, f)
+
+        def words(text):
+            for k, t in enumerate(text.splitlines()):
+                bullet = t.lstrip().startswith("- ")
+                if t.startswith("#"):
+                    line(t.lstrip("# "), _fmt(13, "#000000", bold=True), 18)
+                elif t.strip():
+                    line("\u2022  " + t.lstrip()[2:] if bullet else t.strip(), _fmt(10, "#111111"),
+                         12 if k == 0 else 3 if bullet else 7, 12 if bullet else 0)
+
+        line(d["title"], _fmt(17, "#000000", bold=True))
+        line(d["date"], _fmt(9, "#555555"), 1)
+        if d["people"]:
+            line(d["people"], _fmt(9, "#555555"), 1)
+        if d["header"]["id"] == "none" and d["made"]:
+            line(f"{d['made']} {d['private']}".strip(), _fmt(8, "#555555"), 1)
+        lone = len(d["middle"]) == 1
+        for kind, title, content, extra, fixes in d["middle"]:
+            if kind == "words":
+                words(content)
+                continue
+            if not (lone and kind == "transcript"):
+                line(title, _fmt(13, "#000000", bold=True), 18)
+            if kind == "link":
+                where = f"In the file {beside}" if beside else "In its own file, saved beside this one"
+                line(content if WEB.fullmatch(content) else content or where, _fmt(10, "#111111"), 4)
+            elif kind == "transcript":
+                part = QTextDocument()
+                if content:
+                    fill_transcript(part, content, printing=True, names=extra)
+                    gap = QTextCursor(part)      # it opens with two blank lines; one will do
+                    gap.setPosition(1, QTextCursor.MoveMode.KeepAnchor)
+                    gap.removeSelectedText()
+                elif self.rec["transcript"] and not self.rec.get("segments"):
+                    part.setPlainText(self.rec["transcript"].read_text())
+                else:
+                    part.setPlainText("Nothing was said between those times.")
+                cur.insertBlock(plain, _fmt(10, "#111111"))
+                cur.insertFragment(QTextDocumentFragment(part))
+            else:
+                cur.insertBlock(plain, _fmt(10, "#111111"))
+                cur.insertHtml(report_html("\n".join(content), extra, printing=True))
+            cur.movePosition(QTextCursor.MoveOperation.End)
+            if fixes:
+                line("Corrections", _fmt(10, "#000000", bold=True), 14)
+                for t in fixes:
+                    line(t, _fmt(8, "#333333"), 2)
+        if d["ai_note"]:
+            line(d["ai_note"], _fmt(8, "#777777"), 18)
+        if d["header"]["id"] != "none":
+            said = self.foot.currentData() in ("same", d["header"]["id"])
+            insert_header(doc, d["header"], d["made"], d["private"],
+                          "" if said else d["header"]["text"])
+        return doc
+
+    def markdown(self, beside="", only_transcript=False):
+        d = self.gather(only_transcript)
+        h = d["header"]
+        out = []
+        if h["id"] != "none":
+            out += [f"**{h['name']}**  "]
+        out += [f"{t}  " for t in (d["made"], d["private"]) if t]
+        if h["id"] != "none":
+            out += [f"Made with meet[cap]: {MEETCAP_URL}"]
+        out += ["", "---", ""] if out else []
+        out += [f"# {d['title']}", "", d["date"] + ("  " if d["people"] else "")]
+        out += [d["people"]] if d["people"] else []
+        for kind, title, content, extra, fixes in d["middle"]:
+            if kind == "words":
+                out += ["", re.sub(r"^# ", "## ", content, flags=re.M)]
+                continue
+            out += ["", f"## {title}"]
+            if kind == "link":
+                out += ["", f"<{content}>" if content.startswith("http") else content or f"[{beside}](<{beside}>)"]
+            elif kind == "report":
+                out += ["", "\n".join(content).strip()]
+            elif content:
+                last = None
+                for s in content:
+                    who, t0 = s.get("speaker") or "", int(s.get("start") or 0)
+                    if who != last:
+                        out += ["", f"**{who}** \u00b7 {t0 // 60}:{t0 % 60:02d}", ""]
+                        last = who
+                    out.append((s.get("text") or "").strip())
+            elif self.rec["transcript"] and not self.rec.get("segments"):
+                out += ["", self.rec["transcript"].read_text().strip()]
+            if fixes:
+                out += ["", "### Corrections", ""] + [f"- {t}" for t in fixes]
+        out += ["", f"*{d['ai_note']}*"] if d["ai_note"] else []
+        out += ["", "---", "", self.footer_text()] if self.footer_text() else []
+        return "\n".join(out) + "\n"
+
+    # --- showing and saving
+
+    def _paint(self, printer):
+        try:
+            doc = self.document()
+            if self.complaint:
+                self.note.setText("")
+            self.complaint = False
+        except ValueError as e:
+            self.note.setText(f"\u201c{e}\u201d is not a time. Use one like 55:08.")
+            self.complaint = True
+            doc = QTextDocument()
+        except OSError as e:
+            self.note.setText(f"Could not read it: {e}")
+            doc = QTextDocument()
+        self.pages = paint_pages(doc, printer, self.footer_text(), self.numbers.isChecked())
+
+    def _ask(self, kind, suffix):
+        what = [b.get("id") or b["kind"] for b in self.blocks if b["kind"] != "words"]
+        tail = what[0] if len(what) == 1 else "report"
+        lo, hi = self.span()
+        if lo or hi:
+            tail += f"-part-{lo or 0}-{hi or 'end'}"
         out, _ = QFileDialog.getSaveFileName(
-            self, "Export transcript as PDF", default, "PDF (*.pdf)")
+            self, f"Save as {kind}", str(Path.home() / f"{self.rec['stem']}-{tail}{suffix}"),
+            f"{kind} (*{suffix})")
+        if out and not out.lower().endswith(suffix):
+            out += suffix
+        return out
+
+    def _save(self, kind, suffix, write):
+        try:
+            clock(self.t_from.text()), clock(self.t_to.text())
+        except ValueError as e:
+            self.note.setText(f"\u201c{e}\u201d is not a time. Use one like 55:08.")
+            return
+        out = self._ask(kind, suffix)
         if not out:
             return
-        if not out.lower().endswith(".pdf"):
-            out += ".pdf"
-
-        doc = QTextDocument()
-        keep = self.show_original
-        self.show_original = False             # what you send carries the corrections
-        segs = self.load_segments(rec)
-        self.show_original = keep
-        when = rec["when"].strftime("%A %d %B %Y, %H:%M")
-        made = self.transcript_model(rec)
-        names = rec["meta"].get("speakers") or {}
-        if segs:
-            if self.cur_applied:
-                when += "   \u00b7   " + tx().corrected_by(self.cur_applied)
-            fill_transcript(doc, segs, rec["name"], when, printing=True, names=names)
-            if self.cur_applied:
-                # Every correction, listed: what it was, what it is, who, when, why.
-                cur = QTextCursor(doc)
-                cur.movePosition(QTextCursor.MoveOperation.End)
-                cur.insertBlock()
-                cur.insertBlock()
-                cur.insertText("Corrections", _fmt(12, "#000000", bold=True))
-                raw = json.loads(rec["segments"].read_text()).get("segments") or []
-                for e in self.cur_applied:
-                    sg = raw[e["seg"]] if 0 <= e.get("seg", -1) < len(raw) else {}
-                    t0 = int(float(sg.get("start") or 0))
-                    if e.get("field") == "speaker":
-                        what = (f"moved from {names.get(e['before'], e['before'])} "
-                                f"to {names.get(e['after'], e['after'])}")
-                    else:
-                        what = f"\u201c{e['before'].strip()}\u201d \u2192 \u201c{e['after'].strip()}\u201d"
-                    cur.insertBlock()
-                    cur.insertText(f"{t0 // 60}:{t0 % 60:02d}  {what}  ({e.get('by', '?')}, "
-                                   f"{(e.get('at') or '').replace('T', ' ')}"
-                                   + (f"; {e['note']}" if e.get("note") else "") + ")",
-                                   _fmt(9, "#333333"))
-        else:
-            try:
-                doc.setPlainText(rec["transcript"].read_text())
-            except OSError as e:
-                QMessageBox.warning(self, "meetcap", f"Could not read it: {e}")
+        beside = ""
+        if any(b["kind"] == "link" and not b.get("url") for b in self.blocks) and not self.rec.get("branch"):
+            beside = f"{Path(out).stem}-transcript{suffix}"
+            if (Path(out).parent / beside).exists() and QMessageBox.question(
+                    self, "Transcript", f"Replace {beside}, which is already there?"
+                    ) != QMessageBox.StandardButton.Yes:
                 return
-        letterhead(doc, made)
+        try:
+            write(out, beside, False)
+            left = list(self.left_out)
+            if beside:
+                write(str(Path(out).parent / beside), "", True)
+        except OSError as e:
+            QMessageBox.warning(self, "meetcap", f"Could not save it: {e}")
+            return
+        if not Path(out).exists():
+            QMessageBox.warning(self, "meetcap", f"Could not save {out}")
+            return
+        self.note.setText(f"Saved {Path(out).name}" + (f" and {beside}" if beside else "")
+                          + (f". Left out, not written yet: {', '.join(left)}" if left else ""))
+        self.win.status.setText(f"Saved {Path(out).name}")
 
-        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
-        printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
-        printer.setOutputFileName(out)
-        # Wrap to the page rather than to whatever width the pane happens to be.
-        doc.setPageSize(printer.pageRect(QPrinter.Unit.Point).size())
-        doc.print(printer)
-        self.status.setText(f"Saved {Path(out).name}")
+    def save_pdf(self):
+        self._save("PDF", ".pdf", lambda out, beside, only: paint_pages(
+            self.document(beside, only), page_printer(out), self.footer_text(), self.numbers.isChecked()))
+
+    def save_md(self):
+        self._save("Markdown", ".md", lambda out, beside, only: Path(out).write_text(
+            self.markdown(beside, only)))
 
 
 def main():

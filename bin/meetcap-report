@@ -154,15 +154,25 @@ def mmss(t):
     return f"{t // 3600}:{t % 3600 // 60:02d}:{t % 60:02d}" if t >= 3600 else f"{t // 60}:{t % 60:02d}"
 
 
-def turns(src, who_of=None):
+def clip(segs, lo, hi):
+    """Part of a transcript, cut the way the app cuts it."""
+    if lo is None and hi is None:
+        return segs
+    sys.dont_write_bytecode = True
+    mod = SourceFileLoader("mc_transcribe", str(HERE / "meetcap-transcribe")).load_module()
+    return mod.clip_segments(segs, lo, hi)
+
+
+def turns(src, who_of=None, lo=None, hi=None):
     """Speaker turns with names applied and echo left out. who_of(label,
-    name) overrides the name, for a combination of meetings."""
+    name) overrides the name, for a combination of meetings. lo and hi
+    (seconds) take part of the recording."""
     stem = src.name.removesuffix("-transcript.json")
     meta_path = src.with_name(f"{stem}.json")
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
     names = meta.get("speakers") or {}
     out = []
-    for s in json.loads(src.read_text()).get("segments") or []:
+    for s in clip(json.loads(src.read_text()).get("segments") or [], lo, hi):
         text = (s.get("text") or "").strip()
         if s.get("echo") or not text:
             continue
@@ -274,12 +284,17 @@ def cmd_run(args):
     if not src.name.endswith("-transcript.json"):
         return run_combined(args, src)
     kind, model = resolve(args)
-    ts, meta, stem = turns(src)
+    lo, hi = args.start or None, args.end
+    ts, meta, stem = turns(src, lo=lo, hi=hi)
     if not ts:
-        die("the transcript is empty")
+        die("nothing was said in that part" if lo or hi else "the transcript is empty")
     body, n, secs = draft(kind, model, [("", "", ts)], args)
     title = meta.get("name") or stem
-    out = src.with_name(f"{stem}-report-{kind['id']}.md")
+    part = ""
+    if lo or hi:                        # the app reads these times back from the name
+        part = f"-part-{lo or 0}-{hi or 'end'}"
+        title += f" ({mmss(lo or 0)} to {mmss(hi) if hi else 'the end'})"
+    out = src.with_name(f"{stem}-report-{kind['id']}{part}.md")
     out.write_text(
         f"# {kind['title']}: {title}\n\n"
         f"*Draft by {model}, {datetime.now():%Y-%m-%d %H:%M}, from the transcript "
@@ -300,6 +315,8 @@ def run_combined(args, src):
     except ValueError:
         die(f"{src} is not a combined file")
     members = branch.get("members") or []
+    if args.start or args.end:
+        die("--from and --to are for one recording, not a combination")
     if len(members) < 2:
         die(f"{src} does not list two or more recordings")
     if len(members) > 26:
@@ -351,6 +368,9 @@ def main():
     r.add_argument("transcript", help="a -transcript.json (or its .md), or a combined file")
     r.add_argument("--type", required=True, help="a report type id (see 'types')")
     r.add_argument("--model", help="default: the one chosen last (see 'models')")
+    r.add_argument("--from", dest="start", type=int, metavar="SECONDS",
+                   help="use the recording from here, when it holds more than one meeting")
+    r.add_argument("--to", dest="end", type=int, metavar="SECONDS", help="and up to here")
     r.add_argument("--chunk-minutes", type=int, default=20,
                    help="long meetings go to the model in pieces this long (default 20)")
     r.add_argument("--num-ctx", type=int, default=16384,

@@ -24,6 +24,23 @@ scrolling only when the highlight would otherwise leave the screen - word by
 word when the transcript has word timings, and by phrase when it does not, so
 transcripts made before those timings existed still follow along.
 
+**Report builder** (or **PDF** on a recording's row) puts together something to
+send, with the pages as they will print beside it. A report is a header, a title,
+a stack of blocks and a footer. **Add block** offers a summary, action items and
+the rest, your own words, the full transcript, or a link to it. A local model
+writes a block when you add it. With no address, the link block saves the
+transcript as its own file beside the report. The layout is remembered for the
+next meeting. Save as PDF or Markdown.
+
+When one recording holds two meetings, the builder looks for the break (a quiet
+spell after goodbyes) and offers each meeting on its own. **Find breaks** lists
+the quiet spells to check by ear. Blocks are written from the part you chose.
+
+Headers are yours to make (**New**): a name, a line of text and a logo, kept in
+`~/.config/meetcap/headers`. The line saying which models made the document is
+written by meetcap, and it says "No data was shared beyond the local model" only
+when every model is known to be local.
+
 When you press **Start recording**, a notice pops up with words to say aloud or
 paste into the meeting chat, and a **Copy notice** button. Change the wording in
 `~/.config/meetcap/notice` (and `notice-only-me`). If someone asks not to be
@@ -178,7 +195,7 @@ transcript stays on your machines.
     meetcap-report set-model <model>          # change the default
     meetcap-report run <file>-transcript.json --type decisions
 
-In the app, **Reports** on the transcript writes and opens them. Nothing about
+In the app, **Report builder** writes them, and the Reports page lists them. Nothing about
 the model is fixed: the list comes from Ollama, and the default is the one you
 chose last. Each kind of report is a prompt file in
 `~/.config/meetcap/reports/` (copied from `reports/` on first use) that you can

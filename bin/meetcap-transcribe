@@ -790,6 +790,30 @@ def cmd_dedupe(args):
     print(f"Rewrote {md}\n        {js}")
 
 
+def clip_segments(segs, lo=None, hi=None):
+    """The segments said from `lo` up to `hi` (seconds; None is open). One that
+    runs across an edge is cut between words, when it has their times - Whisper
+    can join the last words of one meeting to the first of the next. A corrected
+    line has lost its word times, so it goes by where it starts."""
+    if lo is None and hi is None:
+        return list(segs)
+    inside = lambda t: (lo is None or t >= lo) and (hi is None or t < hi)
+    out = []
+    for s in segs:
+        words = [] if s.get("corrections") else s.get("words") or []
+        if not words:
+            if inside(float(s.get("start") or 0)):
+                out.append(s)
+            continue
+        keep = [w for w in words if inside(float(w["start"]))]
+        if len(keep) == len(words):
+            out.append(s)
+        elif keep:
+            out.append(dict(s, words=keep, text="".join(w.get("word", "") for w in keep),
+                            start=keep[0]["start"], end=keep[-1]["end"]))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(prog="meetcap-transcribe")
     sub = ap.add_subparsers(dest="cmd", required=True)
